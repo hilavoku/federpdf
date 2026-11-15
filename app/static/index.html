@@ -187,7 +187,11 @@
      fort, die Ecke schliesst bündig (Nutzer-Fund v0.21.36-Runde). */
   header::before { content:none; }
   header .tbtn { position: relative; z-index: 1; }
-  header .tbtn.active { background: transparent; }   /* die gleitende Pill liefert die Fläche */
+  /* Nur die Werkzeug-Knöpfe sind pill-getragen (direkte Kinder der .kopfzeile) -
+     die Unterwerkzeuge in markBar/drawBar tragen ihre EIGENE .active-Fläche
+     (v0.21.59: die alte Nachfahren-Regel streifte ihnen das Hintergrundfeld ab,
+     im hellen Theme blieb die weiße aktive Glyph auf weißem Grund übrig). */
+  header .kopfzeile > .tbtn.active { background: transparent; }   /* die gleitende Pill liefert die Fläche */
   ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
   .siglock { width:72px; height:36px; flex:none; border-radius:5px; background:var(--chrome2); display:flex;
              align-items:center; justify-content:center; color:var(--muted); font-family:var(--icon); font-size:16px; }
@@ -501,6 +505,11 @@
                --feld-border: #2a6fd6; --fokus-ring: rgba(76, 194, 255, .35); }
   body.light .pagewrap { box-shadow:0 1px 4px rgba(30,40,60,.25), 0 0 0 1px rgba(0,0,0,.06); }
   body.light ::-webkit-scrollbar-thumb { background:#c4cbd6; border-color:var(--bg); }
+  /* Aktive/angewählte Knöpfe tragen ihre Glyph WEISS - auf der hellblauen
+     Aktivefläche (--accent-dim #cfe6f8) ist Weiß unlesbar, der T-Knopf
+     schien zu "verschwinden" (Nutzer-Fund v0.21.59, helles Theme). Im
+     dunklen Theme bleibt Weiß richtig (Gold-Dim auf dunklem Grund). */
+  body.light .tbtn.active, body.light .tbtn.an { color: var(--accent); }
 
   ::-webkit-scrollbar { width:11px; height:11px; }
   ::-webkit-scrollbar-thumb { background:#39414e; border-radius:6px; border:3px solid var(--bg); }
@@ -1285,20 +1294,27 @@ function setMode(m) {
 }
 
 /* Kontextleiste: genau EINE Werkzeuggleiste je Tool/Auswahl (Text/Markieren/
-   Zeichnen) - Auswahl schlaegt Modus. */
+   Zeichnen) - die LEISTE folgt der Auswahl, der KNOPF dem Modus. (Bis
+   v0.21.58 erbte der Knopf die Auswahl: nach dem Verschieben eines Texts mit
+   dem Pfeil leuchtete das T, obwohl der Pfeil das bewaffnete Werkzeug blieb -
+   der Nutzer musste den "bereits aktiven" T-Knopf erneut klicken, um ein
+   neues Textfeld zu beginnen, Nutzer-Fund v0.21.59. Anzeige = Cursor =
+   Verhalten, kein Mischzustand.) */
 function kontextLeiste() {
   const sep = document.getElementById('kontextSep');
   ['fmtBar','markBar','drawBar'].forEach(id => document.getElementById(id).style.display = 'none');
   let welche = null;
-  let zielBtn = 'btnNormal';
   if (selAnnot && selAnnot.div && selAnnot.div._annot) {
     const t = selAnnot.div._annot.type;
     welche = t === 'text' ? 'fmtBar' : t === 'markup' ? 'markBar' : t === 'shape' ? 'drawBar' : null;
-    zielBtn = t === 'text' ? 'btnText' : t === 'markup' ? 'btnMark' : t === 'shape' ? 'btnDraw' : 'btnNormal';
-  } else if (mode === 'text' || inline || origEdit) { welche = 'fmtBar'; zielBtn = 'btnText'; }
-  else if (mode === 'mark') { welche = 'markBar'; zielBtn = 'btnMark'; }
-  else if (mode === 'draw') { welche = 'drawBar'; zielBtn = 'btnDraw'; }
-  if (mode !== 'normal') zielBtn = MODUS_BTN[mode] || 'btnNormal';   // Modus schlaegt Auswahl (z. B. Loeschen)
+  } else if (mode === 'text' || inline || origEdit) { welche = 'fmtBar'; }
+  else if (mode === 'mark') { welche = 'markBar'; }
+  else if (mode === 'draw') { welche = 'drawBar'; }
+  // Knopf = Werkzeug-Zustand (Anzeige = Verhalten); ABER: offen stehende
+  // Text-Editoren SIND aktive Textbearbeitung (Inline-Editor, Originaltext-
+  // Doppelklick) - dann leuchtet das T, auch bei Modus "normal"
+  // (Nutzer-Fund v0.21.59, zweite Runde: Doppelklick-Editor, Pfeil blieb).
+  const zielBtn = (inline || origEdit) ? 'btnText' : (MODUS_BTN[mode] || 'btnNormal');
   ['btnNormal','btnText','btnMark','btnDraw','btnDel'].forEach(id =>
     document.getElementById(id)?.classList.remove('active'));
   document.getElementById(zielBtn)?.classList.add('active');
@@ -3047,6 +3063,7 @@ async function commitOriginalEdit() {
   st.ta.remove();
   st.delBtn.remove();
   origmarkLeeren();   // Sammlung war das Arbeitspapier dieses Editors: mit Abschluss weg (v0.20.1)
+  kontextLeiste();    // Knopf-Markierung zurueck zum Werkzeug (T leuchtete waehrend des Editors)
   const normalisiere = (t) => t.split('\n').map(zeile => zeile.replace(/[ \t]+/g, ' ').trim())
                                .join('\n').replace(/\n{3,}/g, '\n\n').trim();
   const text = normalisiere(st.ta.value);   // Zeilenumbrueche bleiben erhalten

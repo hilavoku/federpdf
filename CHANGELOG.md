@@ -1,6 +1,29 @@
 # FederPDF — Changelog
 
-Alle Versionen vom ersten Prototyp bis heute. Datum: 2026-11-14.
+Alle Versionen vom ersten Prototyp bis heute. Datum: 2026-11-15.
+
+## v0.21.59 — Aktive Werkzeug-Knöpfe bleiben sichtbar; Knopf-Markierung folgt dem Werkzeug
+- **Fehlerbehobung (helles Design: „Beim Klick auf das T-Symbol verschwindet
+  es und es bleibt ein freies Quadrat zurück"):** Das Symbol des aktiven
+  Werkzeugs wurde in Weiß dargestellt — auf der hellblauen Aktivfläche des
+  hellen Designs war Weiß unlesbar, der Knopf schien zu verschwinden. Aktive
+  und hervorgehobene Knöpfe führen ihr Symbol jetzt in der Akzentfarbe des
+  Designs; das dunkle Design bleibt unverändert (weißes Symbol). Dieselbe
+  Ursache betraf den Lesen/Bearbeiten-Knopf und die Unterauswahl in den
+  Markier-/Zeichen-Werkzeugleisten, deren aktive Fläche im hellen Design
+  ebenfalls fehlte — beides ist behoben.
+- **Fehlerbehobung („Um ein weiteres Textfeld einzugeben, muss ich den
+  bereits als aktiv angezeigten T-Knopf noch einmal anklicken"):** Nach dem
+  Verschieben eines Textes mit dem Auswahl-Werkzeug leuchtete der T-Knopf,
+  obwohl das Auswahl-Werkzeug das aktive Werkzeug blieb — die Markierung
+  versprach den Textmodus, und ein Klick aufs Papier bewegte den gewählten
+  Text, statt einen neuen Editor zu öffnen. Der beleuchtete Werkzeug-Knopf
+  zeigt jetzt immer das tatsächlich aktive Werkzeug; die Formatleiste folgt
+  weiterhin der Auswahl, sodass Schrift, Stil, Größe, Zeichenabstand und
+  Farbe des gewählten Textes unverändert einstellbar bleiben. Während
+  aktiver Textbearbeitung (Doppelklick auf Originaltext oder offener
+  Text-Editor) leuchtet das T als Anzeige des gerade laufenden
+  Bearbeitungszustands und kehrt nach dem Abschluss zum Werkzeug zurück.
 
 ## v0.21.58 — Textrahmen bleibt einzeilig; Schriftanzeige folgt der Auswahl
 - **Fehlerbehobung (Nutzer-Fund: „Textrahmen nur eine Zeile hoch gezogen — der

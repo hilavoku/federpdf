@@ -1,6 +1,47 @@
 # FederPDF — Changelog
 
-Alle Versionen vom ersten Prototyp bis heute. Datum: 2026-11-15.
+Alle Versionen vom ersten Prototyp bis heute. Datum: 2026-12-25.
+
+## v0.21.60 — Der Text-Kasten folgt dem Text beim Nachbearbeiten
+- **Fehlerbehobung (Nutzer-Fund: „Text im Editor auf zwei Zeilen ergänzt —
+  nach dem Verlassen des Textfeldes ist nur noch die eine Zeile da"):** Beim
+  Bearbeiten eines bestehenden Textes behielt das Programm stur den Kasten
+  der alten Fassung. Der Editor wuchs mit dem getippten Text, das gesetzte
+  Objekt aber nicht: eine hinzugefügte Zeile (ebenso eine größere Schrift
+  oder eine längere Zeile) fiel aus dem Kasten heraus — die Oberfläche
+  schneidet am Kastenrand ab, in Datei und Druck fehlte der Rest ebenfalls.
+  Beim Anlegen eines neuen Textes war das nie der Fall, nur beim
+  Wieder-Ergänzen. Jetzt gilt für jeden Text: **der Kasten ist nie kleiner
+  als sein Text.** Beim Nachbearbeiten wird die Höhe aus dem Text berechnet
+  (wie beim Anlegen — der Editor zeigt genau diese Höhe), die Breite bleibt
+  mindestens die alte und wächst, wenn eine Zeile länger wird. Die Breite
+  wird aus den echten Schriftmaßen gemessen statt aus einer Schätzung
+  (fallweise rissen lange Zeilen aus breiten Zeichen bisher auch bei neuen
+  Texten am Kastenrand ab). Wird der Text kürzer, passt sich die Höhe wieder
+  an; Rückgängig stellt den vorherigen Text samt Kasten wieder her.
+- **Fehlerbehobung (gleiche Ursache, Formatleiste):** Eine an einem
+  ausgewählten Text neu gewählte größere Schrift ließ den Kasten ebenfalls
+  auf dem alten Maß — der Text wurde unten und rechts abgeschnitten. Die
+  Leiste liefert jetzt die passende Kastenhöhe mit, der Server hebt zu kleine
+  Maße in jedem Fall auf den Platzbedarf des Textes an.
+- **Fehlerbehobung (Zeilenraster):** Beim Nachbearbeiten eines Textes, der
+  aus dem Originaltext hervorgegangen ist, ging das gemessene Zeilenraster
+  der Vorlage bei jedem Bearbeitungsschritt still auf den Standard zurück —
+  die Zeilen rückten nach einem Tippfehler-Korrektur enger zusammen. Das
+  Raster wird jetzt mitgegeben und bleibt erhalten.
+- **Fehlerbehobung (Rückgängig beim Verschieben eines Textes):** Nach dem
+  Rückgängigmachen einer Verschiebung trug der Text wieder das Erscheinungs-
+  bild der allgemeinen PDF-Bibliothek statt des eigenen: Zeichenabstand
+  weg, fremder Zeilenabstand. In der Arbeitsansicht war das unsichtbar
+  (sie zeichnet den Text selbst), in gespeicherter Datei, Druck und anderen
+  Betrachtern aber falsch. Das eigene Erscheinungsbild wird nach dem
+  Rückgängigmachen wiederhergestellt.
+- **Beleg:** Die Testsuite prüft den gemeldeten Ablauf (Einzeiler anlegen,
+  im Editor Zeile ergänzen, verlassen) jetzt bis in die Datei hinein: Kasten-
+  höhe, Breite, Schriftgröße, Rückgängig, Zeilenraster, Erscheinungsbild
+  (BBox, Zeichenabstand, Zeilen) und — nach Speichern wie nach Einbrennen —
+  Farbpixel genau dort, wo die zweite Zeile stehen muss. Am vorherigen Stand
+  scheitern diese Checks, am neuen bestehen sie.
 
 ## v0.21.59 — Aktive Werkzeug-Knöpfe bleiben sichtbar; Knopf-Markierung folgt dem Werkzeug
 - **Fehlerbehobung (helles Design: „Beim Klick auf das T-Symbol verschwindet

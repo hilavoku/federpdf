@@ -1273,6 +1273,154 @@ try:
           any(a.type[1] == "FreeText" for p in vdoc for a in (p.annots() or [])), "")
     vdoc.close()
 
+    # ---------- v0.21.60: Freitext-Kasten folgt dem Text (Nutzer-Fund: im Editor
+    # um eine Zeile ergaenzter Text zeigte nach dem Verlassen nur noch Zeile 1) ----------
+    # Wurzel: annot_text behielt bei xref>0 stur das Rect der ALTEN Annotation
+    # ("Groesse via Move aendern") - zugefuegte Zeile, groessere Schrift oder
+    # laengere Zeile fielen aus dem Kasten (Overlay overflow:hidden, der AP clippt
+    # an seiner BBox). Jetzt: das GESENDETE Rect gilt, der Server hebt es nie
+    # unter den Platzbedarf (_txt_bedarf, echte Schriftmetriken), und der
+    # Undo-Eintrag merkt den wahren Vorher-Zustand. Zweiter Fund derselben
+    # Familie: das Undo einer Text-Verschiebung liess MuPDFs Standard-AP stehen
+    # (Zeichenabstand weg, fremdes Zeilenraster - im Overlay unsichtbar).
+    kx_pfad = os.path.join(FIXDIR, "pw_test_kasten.pdf")
+    kx = _pm.open()
+    kx.new_page()
+    kx.save(kx_pfad)
+    kx.close()
+    kxd = requests.get(BASE + "/api/open", params={"q": kx_pfad}, timeout=10).json()
+    kdid = kxd["id"]
+
+    def ktext(xref, rect, txt, size=11, **mehr):
+        data = {"page": "0", "rect": str(rect), "text": txt, "size": str(size), "xref": str(xref),
+                "font": "helv", "color": "0,0,0"}
+        data.update({k: str(v) for k, v in mehr.items()})
+        return requests.post(f"{BASE}/api/annot/text/{kdid}", data=data, timeout=10).json()
+
+    def kinfo(xref):
+        return next((a for a in requests.get(f"{BASE}/api/annots/{kdid}/0", timeout=10).json()
+                     if a["xref"] == xref), {})
+
+    # Nutzerablauf: Einzeiler (Klick-Pfad 140x16) -> Doppelklick -> Zeile dazu -> verlassen
+    r = ktext(0, [100, 100, 240, 116], "Dies ist ein Text.")
+    kx1 = r.get("xref")
+    i1 = kinfo(kx1)
+    check("Kasten: Einzeiler angelegt (140x16)",
+          r.get("ok") and abs(i1.get("rect", [0] * 4)[3] - 116) < 0.01, str(i1))
+    r = ktext(kx1, [100, 100, 240, 128.6], "Dies ist ein Text.\r\nTest 1234")   # wie FormData liefert: CRLF
+    kx2 = r.get("xref")
+    i2 = kinfo(kx2)
+    check("Kasten: Re-Edit + Zeile -> Hoehe 28.6, 2 Zeilen, einheitlich LF",
+          abs(i2.get("rect", [0] * 4)[3] - 128.6) < 0.01 and i2.get("rect", [0] * 4)[:2] == [100.0, 100.0]
+          and i2.get("text") == "Dies ist ein Text.\nTest 1234", str(i2))
+    # Sicherheitsnetz fuer alle Aufrufer (alter Client, Formatleiste): zu kleines Rect
+    r = ktext(kx2, [100, 100, 240, 116], "Eins\nZwei\nDrei")
+    kx3 = r.get("xref")
+    i3 = kinfo(kx3)
+    check("Kasten: zu kleines gesendetes Rect wird auf den Bedarf gehoben (3 Zeilen >= 42.9)",
+          i3.get("rect", [0] * 4)[3] - i3.get("rect", [9] * 4)[1] >= 42.9 - 0.01, str(i3))
+    klang = "Dies ist eine sehr viel laengere Zeile als der Kasten urspruenglich breit war."
+    r = ktext(kx3, [100, 100, 240, 128.6], klang)
+    kx4 = r.get("xref")
+    i4 = kinfo(kx4)
+    kbreite = _pm.get_text_length(klang, fontname="helv", fontsize=11)
+    check("Kasten: laengere Zeile -> Breite waechst auf Messung+12",
+          i4.get("rect", [0] * 4)[2] - i4.get("rect", [9] * 4)[0] >= kbreite + 12 - 0.01 and kbreite + 12 > 140,
+          f"{i4.get('rect')} messung={kbreite:.1f}")
+    r = ktext(kx4, [100, 100, i4["rect"][2] - i4["rect"][0] + 100, 128.6], "Gross", size=40)
+    kx5 = r.get("xref")
+    i5 = kinfo(kx5)
+    check("Kasten: Schrift 40 pt -> Hoehe >= 52",
+          i5.get("size") == 40 and i5.get("rect", [0] * 4)[3] - i5.get("rect", [9] * 4)[1] >= 52 - 0.01, str(i5))
+    # Kuerzer wieder: die Hoehe darf schrumpfen (gesendetes Rect gilt), nie unter den Bedarf
+    r = ktext(kx5, [100, 100, 240, 116], "Kurz")
+    kx6 = r.get("xref")
+    i6 = kinfo(kx6)
+    check("Kasten: kuerzerer Text -> gesendetes 140x16 gilt (kein Zwangs-Alt-Rect)",
+          abs(i6.get("rect", [0] * 4)[3] - 116) < 0.01 and abs(i6.get("rect", [0] * 4)[2] - 240) < 0.01, str(i6))
+    r = ktext(kx6, [100, 100, 150, 116], "Kurz\nZwei")
+    kx7 = r.get("xref")
+    i7 = kinfo(kx7)
+    check("Kasten: unter dem Bedarf liegendes Rect -> Server hebt an (2 Zeilen >= 28.6)",
+          i7.get("rect", [0] * 4)[3] - i7.get("rect", [9] * 4)[1] >= 28.6 - 0.01, str(i7))
+    u = requests.post(f"{BASE}/api/undo/{kdid}", timeout=10).json()
+    kliste = requests.get(f"{BASE}/api/annots/{kdid}/0", timeout=10).json()
+    kalt = next((a for a in kliste if a.get("text") == "Kurz"), {})
+    check("Kasten: Undo stellt den wahren Vorher-Zustand wieder (Text + Rect 140x16), neuer xref weg",
+          u.get("undone") and not any(a["xref"] == kx7 for a in kliste)
+          and abs(kalt.get("rect", [0] * 4)[3] - 116) < 0.01 and abs(kalt.get("rect", [0] * 4)[2] - 240) < 0.01,
+          f"{u} {kalt}")
+    # Zeilenraster eines ersetzten Originaltexts (leading) bei 3 Zeilen: das Overlay
+    # braucht n x leading, der AP 1,15 Groesse + (n-1) x leading
+    r = ktext(0, [300, 300, 440, 334], "Eins\nZwei\nDrei", size=12, spacing="2.5", leading="16")
+    kg = r.get("xref")
+    ig = kinfo(kg)
+    check("Kasten: Leading 16 bei 3 Zeilen -> Hoehe >= 49.5, leading + spacing bleiben",
+          ig.get("leading") == 16 and abs(ig.get("spacing", 0) - 2.5) < 0.01
+          and ig.get("rect", [0] * 4)[3] - ig.get("rect", [9] * 4)[1] >= 49.5 - 0.01, str(ig))
+    # Undo einer Verschiebung: vorher stand danach MuPDFs Standard-AP im Objekt
+    requests.post(f"{BASE}/api/annot/move/{kdid}", data={
+        "page": "0", "xref": str(kg), "rect": "[310,310,450,344]"}, timeout=10)
+    requests.post(f"{BASE}/api/undo/{kdid}", timeout=10)
+    ig = kinfo(kg)
+    check("Kasten: Undo Verschiebung - Rect zurueck", abs(ig.get("rect", [9] * 4)[0] - 300) < 0.01, str(ig))
+    # Datei-Blick: Nutzerablauf nochmal (Einzeiler -> +Zeile) und SPEICHERN
+    r = ktext(0, [100, 600, 240, 616], "Zeile eins")
+    kp1 = r.get("xref")
+    r = ktext(kp1, [100, 600, 240, 628.6], "Zeile eins\nZeile zwei")
+    kp2 = r.get("xref")
+    ip2 = kinfo(kp2)
+    requests.post(f"{BASE}/api/save/{kdid}", timeout=15)
+    kdoc = _pm.open(kx_pfad)
+    khoch = 0.0
+    kdunkel = 0
+    kbbox_h = 0.0
+    kap_ok = False
+    kundo_ap = None
+    for ka in kdoc[0].annots() or []:
+        if ka.type[1] != "FreeText":
+            continue
+        _t, kapw = kdoc.xref_get_key(ka.xref, "AP/N")
+        kapx = int(kapw.split()[0])
+        kst = kdoc.xref_stream(kapx) or b""
+        if "Zeile zwei" in (ka.info.get("content") or ""):
+            khoch = ka.rect.height
+            # Pruefband UNABHAENGIG vom (evtl. zu kleinen) Kasten, aus der Textmetrik:
+            # unter Zeile 1 (14,3) bis Kastenende (28,6) ab Seitenkante 600 - dort
+            # stehen die Buchstaben der 2. Zeile. Aus dem Kasten abgeleitet mass der
+            # Check am alten Stand Zeile-1-Reste im 16-pt-Kasten und passte zufaellig.
+            kband = _pm.Rect(ka.rect.x0, 614.5, ka.rect.x1, 628.6)
+            kpm = kdoc[0].get_pixmap(dpi=150, clip=kband, annots=True)
+            kdunkel = sum(1 for i in range(1, len(kpm.samples), 3) if kpm.samples[i] < 128)
+        if "Eins" in (ka.info.get("content") or ""):
+            kobj = kdoc.xref_object(kapx, compressed=False)
+            try:
+                kz = [float(v) for v in kobj.split("/BBox [")[1].split("]")[0].split()]
+                kbbox_h = kz[3] - kz[1]
+            except Exception:
+                kbbox_h = 0.0
+            kap_ok = b"2.5 Tc" in kst and kst.count(b" Tm") == 3   # Abstand + 3 Zeilen im Raster
+            kundo_ap = (b"2.5 Tc" in kst, b"/Helv" not in kst)
+    kdoc.close()
+    check("Kasten: Datei-Blick - Zeile 2 hat Farbe dort, wo sie steht (annots=True, 614,5-628,6)",
+          abs(khoch - 28.6) < 0.05 and kdunkel > 200, f"h={khoch:.1f} dunkel={kdunkel}")
+    check("Kasten: AP-BBox im gespeicherten Objekt so hoch wie der Bedarf (alle Zeilen darin)",
+          kbbox_h >= 49.5 - 0.01, f"bbox_h={kbbox_h:.1f}")
+    check("Kasten: AP traegt Tc 2.5 und 3 Zeilen im Raster 16", kap_ok, "")
+    check("Kasten: Undo Verschiebung - eigener AP bleibt (Tc 2.5, kein Standard-/Helv-AP)",
+          kundo_ap == (True, True), str(kundo_ap))
+    # Einbrennen: Zeile 2 ist dann Seiteninhalt (Raster ohne Annotationen) - dasselbe
+    # metrische Pruefband wie oben
+    requests.post(f"{BASE}/api/save/{kdid}?flatten=1", timeout=20)
+    kdoc = _pm.open(kx_pfad)
+    kr = ip2["rect"]
+    kband = _pm.Rect(kr[0], kr[1] + 14.5, kr[2], kr[1] + 28.6)
+    kpm = kdoc[0].get_pixmap(dpi=150, clip=kband, annots=False)
+    kdunkel2 = sum(1 for i in range(1, len(kpm.samples), 3) if kpm.samples[i] < 128)
+    kdoc.close()
+    check("Kasten: Einbrennen - Zeile 2 ist Seiteninhalt (Farbe im Pruefband)", kdunkel2 > 200,
+          f"dunkel={kdunkel2}")
+
     # --- Sperrzustand nach Server-Neustart (zweiter Prozess, anderer Port) ---
     PORT2 = PORT + 1
     srv2 = subprocess.Popen([EXE, "--port", str(PORT2)], creationflags=subprocess.CREATE_NO_WINDOW)
@@ -1301,10 +1449,12 @@ except Exception as e:
 finally:
     srv.kill()
     # Aufgeraeumt: Wegwerf-Signaturen loeschen, damit nichts uebrig bleibt
+    # (OrphanSig fehlte bis v0.21.60 in der Liste - die Suite liess ihr blaues
+    # Testrechteck dauerhaft im Signatur-Ordner des Server-Verzeichnisses liegen)
     sigdir = os.path.join(os.path.dirname(EXE), "signatures")
     try:
         for fn in os.listdir(sigdir):
-            if fn.startswith(("TestSig", "UndoSig", "TestSig Umbenannt", "PwSig", "DruckSig")):
+            if fn.startswith(("TestSig", "UndoSig", "TestSig Umbenannt", "PwSig", "DruckSig", "OrphanSig")):
                 os.remove(os.path.join(sigdir, fn))
     except Exception:
         pass

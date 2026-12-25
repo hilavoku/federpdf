@@ -2728,6 +2728,18 @@ function applyFormatTo(ta, sizePt) {
   ta.style.color = hex;
 }
 
+/* Kasten-Hoehe eines Freitexts nach seinem TEXT (v0.21.60). Der Editor zeigt
+   genau diese Hoehe (autoGrow), also muss das committete Objekt sie tragen -
+   bei neuen Texten rechnete commitInline sie schon so, beim Wieder-Editieren
+   eines bestehenden Texts blieb bis v0.21.59 das ALTE Rect stehen: eine
+   zugefuegte Zeile (oder groessere Schrift) fiel aus dem Kasten (Overlay
+   overflow:hidden, AP clippt an seiner BBox) - Nutzer-Fund "zweite Zeile weg,
+   sobald ich das Textfeld verlasse". Leading > 0 = Text aus dem Originaltext-
+   Editor: dort gilt das Zeilenraster des Originals + 1,5 Groesse. */
+function textKastenHoehe(zeilen, size, leading) {
+  return leading > 0 ? (zeilen - 1) * leading + size * 1.5 : Math.max(16, zeilen * size * 1.3);
+}
+
 /* Werkzeugleisten-Aenderungen sofort auf die SELEKTIERTE Text-Annotation anwenden
    (wie in ueblichen PDF-Programmen: Objekt anklicken, Schrift oben aendern). */
 let applySelTimer = null;
@@ -2741,12 +2753,20 @@ function applyToolbarToSelected() {
     const hex = document.getElementById('teColor').value;
     const fd = new FormData();
     fd.append('page', selAnnot.div.dataset.page);
-    fd.append('rect', JSON.stringify(a.rect.map(v => Math.round(v * 10) / 10)));
+    const sizeNeu = parseFloat(document.getElementById('teSize').value) || 11;
+    const lead = a.leading || 0;
+    const zeilen = (a.text || '').split(/\r?\n/).length;
+    // Hoehe folgt dem (ggf. groesser gesetzten) Text, Ursprung und Breite bleiben;
+    // leading mitgeben - ohne das setzte jeder Leisten-Eingriff das Zeilenraster
+    // eines ersetzten Originaltexts still auf Standard zurueck.
+    fd.append('rect', JSON.stringify([a.rect[0], a.rect[1], a.rect[2],
+               Math.round((a.rect[1] + textKastenHoehe(zeilen, sizeNeu, lead)) * 10) / 10]));
     fd.append('text', a.text || '');
     fd.append('size', document.getElementById('teSize').value || '11');
     fd.append('font', currentFontAlias());
     fd.append('color', [1, 3, 5].map(i => (parseInt(hex.substr(i, 2), 16) / 255).toFixed(4)).join(','));
     fd.append('spacing', document.getElementById('teAbstand').value || '0');
+    fd.append('leading', lead);
     fd.append('xref', a.xref);
     const r = await fetch('/api/annot/text/' + cur.id, {method: 'POST', body: fd});
     if (r.ok) {
@@ -2849,7 +2869,8 @@ function startInlineEdit(pageN, pdfX, pdfY, existing, vorgabe) {
   // v0.17.0 ein deckendes Weiss - der Annotations-Editor hatte nichts.
   const origDiv = existing ? wrap.querySelector('.annot[data-xref="' + existing.xref + '"]') : null;
   if (origDiv) origDiv.style.visibility = 'hidden';
-  inline = {xref: existing ? existing.xref : 0, page: pageN, ta, delBtn, rect, vorgabe: !!vorgabe, origDiv};
+  inline = {xref: existing ? existing.xref : 0, page: pageN, ta, delBtn, rect, vorgabe: !!vorgabe, origDiv,
+            leading: existing ? (existing.leading || 0) : 0};
   ta.focus();
   if (existing) ta.select();
   autoGrow();
@@ -2880,7 +2901,16 @@ async function commitInline(keepMode) {
   const hex = document.getElementById('teColor').value;
   const color = [1, 3, 5].map(i => parseInt(hex.substr(i, 2), 16) / 255).join(',');
   let rect;
-  if (st.xref) rect = st.rect;
+  if (st.xref) {
+    // Bestehender Text: die HOEHE folgt dem Text (wie bei einem neuen Text - der
+    // Editor zeigt via autoGrow genau diese Hoehe), Ursprung und BREITE bleiben.
+    // Bis v0.21.59 blieb das alte Rect stur stehen: zugefuegte Zeile/groessere
+    // Schrift fiel aus dem Kasten (Nutzer-Fund v0.21.60). Die Breite schrumpft
+    // bewusst nie - der naechste Editor ist so breit wie der Kasten, ein
+    // schmalerer wuerde beim Tippen umbrechen, der AP nie (er clippt nur).
+    const lines = text.split('\n').length;
+    rect = [st.rect[0], st.rect[1], st.rect[2], st.rect[1] + textKastenHoehe(lines, size, st.leading)];
+  }
   else if (st.vorgabe) {
     // Aufgezogener Bereich: Masse bleiben, bei laengerem Text waechst der Kasten.
     // Faktor 1,3: der AP braucht 1,15 + 1,25*(n-1) fach Groesse - mehr Luft als
@@ -2901,6 +2931,7 @@ async function commitInline(keepMode) {
   fd.append('page', st.page); fd.append('rect', JSON.stringify(rect.map(v => Math.round(v * 10) / 10)));
   fd.append('text', text); fd.append('size', size); fd.append('font', font); fd.append('color', color);
   fd.append('spacing', document.getElementById('teAbstand').value || '0');
+  fd.append('leading', st.leading || 0);   // Zeilenraster eines ersetzten Originaltexts erhalten
   fd.append('xref', st.xref);
   const r = await fetch('/api/annot/text/' + cur.id, {method: 'POST', body: fd});
   if (r.ok) {

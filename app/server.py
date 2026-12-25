@@ -34,7 +34,7 @@ os.makedirs(SIGN_DIR, exist_ok=True)
 
 app = FastAPI(title="FederPDF")
 
-APP_VERSION = "0.21.59"   # wird im Über-Dialog (Klick auf Logo/FederPDF) angezeigt
+APP_VERSION = "0.21.60"   # wird im Über-Dialog (Klick auf Logo/FederPDF) angezeigt
 
 
 @app.middleware("http")
@@ -2250,6 +2250,43 @@ def _freetext_ap_mit_abstand(doc, an, page_h, spacing, leading=0.0, did_hint=Non
     doc.xref_set_key(an.xref, "AP", f"<< /N {apx} 0 R >>")
 
 
+def _txt_bedarf(doc, font, size, spacing, leading, text):
+    """Platzbedarf eines Freitexts in pt: (Breite, Hoehe), ab linker oberer Ecke
+    des Rect. So gross muss das Rect MINDESTENS sein, damit AP UND HTML-Overlay
+    den ganzen Text zeigen - der AP bricht nicht um und clippt an seiner BBox,
+    das Overlay bricht bei pre-wrap um und versteckt den Rest hinter
+    overflow:hidden. (Nutzer-Fund v0.21.60: ein bestehender Einzeiler, im Editor
+    um eine Zeile ergaenzt - das alte Rect blieb stur stehen, Zeile 2 war nach
+    dem Verlassen des Editors weg.) Breite aus echten Schriftmetriken statt
+    Schaetzung: + 2 pt Textversatz im AP, + Rand fuer Overlay-Padding und
+    Rundung. Hoehe: n Zeilen im Overlay-Raster (1,3 x size, wie der Client neue
+    Texte anlegt) oder das Zeilenraster des AP mit Vorlauf fuer Ober-/Unter-
+    laengen."""
+    zeilen = text.replace("\r\n", "\n").split("\n")
+    n = len(zeilen)
+    pitch = leading if leading > 0 else size * 1.25          # Zeilenraster des AP
+    # Overlay-Raster: 'normal' (bis ~1,3 x size) ohne Leading, sonst GENAU das
+    # Leading - dann braucht es n x leading (+ Padding), unabhaengig von der Groesse.
+    hoehe = max(n * size * 1.3,                      # n Zeilen, wie der Client neue Texte anlegt
+                size * 1.3 + (n - 1) * pitch,        # AP-Raster mit Vorlauf Ober-/Unterlaengen
+                n * leading + 1.5 if leading > 0 else 0.0)
+    fontobj = None
+    if font.startswith("doc~"):
+        res = _docfont_aufloesen(doc, font)
+        fontobj = res[1] if res is not None else None
+    breite = 0.0
+    for z in zeilen:
+        try:
+            if fontobj is not None:
+                b = fontobj.text_length(z, fontsize=size)
+            else:
+                b = pymupdf.get_text_length(z, fontname=_base14_name(font), fontsize=size)
+        except Exception:
+            b = len(z) * size * 0.55
+        breite = max(breite, b + len(z) * spacing)
+    return breite + 12.0, hoehe
+
+
 @app.post("/api/annot/text/{did}")
 async def annot_text(did: str, page: int = Form(...), rect: str = Form(...), text: str = Form(""),
                      size: float = Form(11), font: str = Form("helv"), color: str = Form("0,0,0"),
@@ -2257,7 +2294,11 @@ async def annot_text(did: str, page: int = Form(...), rect: str = Form(...), tex
     """Freitext-Annotation anlegen oder (bei xref>0) mit neuen Eigenschaften neu erzeugen.
     spacing = Zeichenabstand, leading = Zeilenabstand in Punkten (0 = Standard
     size * 1,25; beim Ersetzen von Originaltext wird der gemessene Zeilenraster
-    des Originals uebergeben, damit die Zeilen an ihrer Position bleiben)."""
+    des Originals uebergeben, damit die Zeilen an ihrer Position bleiben).
+    Das Rect folgt dem TEXT (v0.21.60): es wird nie kleiner als der Platzbedarf
+    (_txt_bedarf) - bei xref>0 gilt das GESENDETE Rect als neues Mass (der
+    Client liefert die Hoehe passend zum Text, die Breite bleibt mindestens die
+    alte), statt stur das Rect der alten Annotation zu behalten."""
     d = _doc(did)
     if page < 0 or page >= d.page_count:
         raise HTTPException(404, "Seite existiert nicht")
@@ -2280,16 +2321,21 @@ async def annot_text(did: str, page: int = Form(...), rect: str = Form(...), tex
     o_font, o_size, o_color, o_text = "helv", 11.0, [0, 0, 0], ""
     o_spacing = 0.0
     o_leading = 0.0
+    alt_r = None
     if xref:
         old = pg.load_annot(xref)
         if old is not None:
-            r = pymupdf.Rect(old.rect)  # Rect der alten Annotation behalten (Groesse via Move aendern)
+            alt_r = pymupdf.Rect(old.rect)   # wahrer Vorher-Zustand (Undo) - NICHT das neue Mass
             old_nm = old.info.get("id", "") or ""
             o_font, o_size, o_color = _txt_props(old_nm)
             o_text = (old.info.get("content") or "").rstrip("\n")
             o_spacing = _txt_spacing(old_nm)
             o_leading = _txt_leading(old_nm)
             pg.delete_annot(old)
+    text = text.replace("\r\n", "\n")   # FormData aus Textareas traegt CRLF - einheitlich LF (AP, Overlay, Undo teilen denselben Text)
+    bedarf_w, bedarf_h = _txt_bedarf(d, font, float(size), spacing_f, leading_f, text)
+    r.x1 = max(r.x1, r.x0 + bedarf_w)   # Kasten nie kleiner als der Text (waechst nur)
+    r.y1 = max(r.y1, r.y0 + bedarf_h)
     a = pg.add_freetext_annot(r, text, fontsize=float(size), fontname=_base14_name(font), text_color=col)
     a.update()
     # Eigenschaften im NM-Marker konservieren (PyMuPDF-Ruecklesen ist unzuverlaessig)
@@ -2301,7 +2347,7 @@ async def annot_text(did: str, page: int = Form(...), rect: str = Form(...), tex
     _freetext_ap_mit_abstand(d, a, pg.rect.height, spacing_f, leading_f)
     if xref:
         push_undo(did, {"op": "text-restore", "page": page, "new_xref": a.xref,
-                        "old": {"rect": list(r), "text": o_text, "font": o_font,
+                        "old": {"rect": list(alt_r), "text": o_text, "font": o_font,
                                 "size": o_size, "color": o_color, "spacing": o_spacing,
                                 "leading": o_leading}})
     else:
@@ -2443,6 +2489,11 @@ def undo(did: str):
             if an.type[1] == "FreeText":
                 an.update()
                 an.set_rect(r)
+                # update() setzte MuPDFs Standard-AP: Zeichenabstand weg, fremdes
+                # Zeilenraster (Nutzer-Fund-Klasse v0.21.60 - im Overlay unsichtbar,
+                # in Datei/Druck falsch). Unseren AP wieder aufbauen wie beim Move.
+                nm = an.info.get("id", "") or ""
+                _freetext_ap_mit_abstand(d, an, pg.rect.height, _txt_spacing(nm), _txt_leading(nm))
     elif op == "text-restore":
         an = pg.load_annot(e["new_xref"])
         if an is not None:

@@ -1683,6 +1683,48 @@ try:
     finally:
         os.chmod(kp_ro, 0o666)
 
+    # --- Ausschluss: digital signiert (Signaturfeld MIT Unterschrift, /V != null) ---
+    # Das Neuschreiben wuerde eine kryptografische Unterschrift entwerten -> verweigern. Leere
+    # Signaturfelder und FederPDF-Bild-Stempel (kein /V) muessen komprimierbar bleiben.
+    def kp_signiert(pfad, modus):
+        """Rauschbild-Seite + Signaturfeld; modus 'xref' (Sig-Objekt per Referenz, wie in echt
+        signierten Dateien), 'inline' (Dictionary im Feld) oder 'leer' (Kontrolle)."""
+        d = _pm.open(); pg = d.new_page(width=595, height=842); b = _io.BytesIO()
+        kp_rausch(1240, 1754, 7).save(b, "JPEG", quality=92); pg.insert_image(pg.rect, stream=b.getvalue())
+        w = _pm.Widget(); w.field_type = _pm.PDF_WIDGET_TYPE_SIGNATURE; w.field_name = "Unterschrift"
+        w.rect = _pm.Rect(60, 760, 300, 800)
+        pg.add_widget(w)
+        wx = next(iter(d[0].widgets()))      # das uebergebene Widget-Objekt kennt seinen xref nicht
+        sig = ("/Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached "
+               "/ByteRange [0 100 200 300] /Contents <414243444546>")
+        if modus == "xref":
+            sx = d.get_new_xref(); d.update_object(sx, f"<< {sig} >>"); d.xref_set_key(wx.xref, "V", f"{sx} 0 R")
+        elif modus == "inline":
+            d.xref_set_key(wx.xref, "V", f"<< {sig} >>")
+        d.save(pfad, garbage=3, deflate=True); d.close()
+
+    for kp_modus in ("xref", "inline"):
+        kp_sp = os.path.join(kp_out, f"komp_signiert_{kp_modus}.pdf")
+        kp_signiert(kp_sp, kp_modus)
+        kp_sv = kp_md5(kp_sp)
+        kp_dsig = kp_offnen(kp_sp)
+        kpi = requests.get(f"{BASE}/api/compress/info/{kp_dsig}", timeout=30).json()
+        check(f"Kompression: signiert ({kp_modus}) - Info gesperrt=signiert", kpi.get("gesperrt") == "signiert" and "Unterschrift" in str(kpi.get("hinweis")), str(kpi))
+        kp_sz = os.path.join(kp_out, f"komp_signiert_{kp_modus}_neu.pdf")
+        r = kp_komp(kp_dsig, stufe=2, path=kp_sz)
+        check(f"Kompression: signiert ({kp_modus}) - verweigert (400 mit Meldung)", r.status_code == 400 and "Unterschrift" in r.text, f"status={r.status_code} {r.text[:120]}")
+        check(f"Kompression: signiert ({kp_modus}) - nichts geschrieben, Original bytegleich", not os.path.exists(kp_sz) and kp_md5(kp_sp) == kp_sv)
+    kp_lp = os.path.join(kp_out, "komp_feld_leer.pdf")
+    kp_signiert(kp_lp, "leer")
+    kp_dleer = kp_offnen(kp_lp)
+    kpi = requests.get(f"{BASE}/api/compress/info/{kp_dleer}", timeout=30).json()
+    check("Kompression: leeres Signaturfeld - nicht gesperrt", kpi.get("gesperrt") is None, str(kpi))
+    kp_lz = os.path.join(kp_out, "komp_feld_leer_neu.pdf")
+    r = kp_komp(kp_dleer, stufe=2, path=kp_lz)
+    kpj = r.json() if r.ok else {}
+    check("Kompression: leeres Signaturfeld - komprimierbar", r.ok and kpj.get("geschrieben") is True, f"status={r.status_code} {str(kpj)[:160]}")
+    check("Kompression: leeres Signaturfeld bleibt in der Datei", any(f[0] == "Unterschrift" for f in kp_blick(kp_lz)["felder"]), str(kp_blick(kp_lz)["felder"]))
+
     # --- Temp-Reste + UI ---
     time.sleep(0.5)
     check("Kompression: kein pw_komp_-Rest im Temp", not _gl.glob(os.path.join(TMPD, "pw_komp_*")), str(_gl.glob(os.path.join(TMPD, "pw_komp_*"))))

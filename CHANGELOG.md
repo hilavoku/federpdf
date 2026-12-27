@@ -33,9 +33,11 @@ Alle Versionen vom ersten Prototyp bis heute. Datum: 2026-12-27.
   kryptografischer Unterschrift werden nicht komprimiert (die Unterschrift
   würde entwertet). Leere Signaturfelder und die Bild-Signaturen der App sind
   nicht betroffen.
-- **Testsuite:** 55 neue Prüfungen im Block „v0.22.0: PDF komprimieren"
+- **Testsuite:** 64 neue Prüfungen im Block „v0.22.0: PDF komprimieren"
   (Original bytegleich, ungespeicherte Objekte im Ergebnis, Zielgröße,
-  Graustufen-Farbquellen, read-only, keine Temp-Reste, UI-Token); insgesamt 222.
+  Graustufen-Farbquellen, read-only, Ausschluss für digital signierte Dokumente
+  — leere Signaturfelder bleiben komprimierbar, keine Temp-Reste, UI-Token);
+  insgesamt 231.
 
 ## v0.21.60 — Der Text-Kasten folgt dem Text beim Nachbearbeiten
 - **Fehlerbehobung (Nutzer-Fund: „Text im Editor auf zwei Zeilen ergänzt —

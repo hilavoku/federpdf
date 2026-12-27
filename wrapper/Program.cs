@@ -238,6 +238,14 @@ internal static class Program
                             }
                         }
                     }
+                    else if (msg != null && msg.StartsWith("compress|"))
+                    {
+                        // "compress|<docid>|<vorschlag>|<stufe>|<ziel_mb>|<grau>|<ordner>" (v0.22.0)
+                        // -> Systemdialog fuer die NEUE Datei, dann Server, dann pwCompressDone
+                        var teile = msg.Split('|');   // Pfade enthalten nie '|'
+                        if (teile.Length >= 7)
+                            await CompressAsync(teile[1], teile[2], teile[3], teile[4], teile[5], teile[6], webView);
+                    }
                 };
 
                 // Erst den Startbildschirm zeigen - NIE die Edge-Fehlerseite
@@ -589,6 +597,99 @@ internal static class Program
     {
         try { await webView.CoreWebView2.ExecuteScriptAsync($"window.pwDruckFertig && window.pwDruckFertig({wert});"); }
         catch { /* UI evtl. schon geschlossen */ }
+    }
+
+    /// <summary>Test-Haken fuer den kopflosen Harness (Muster DruckHarness): ist er
+    /// gesetzt, ueberspringt CompressAsync den Systemdialog - sein Ergebnis ist das
+    /// Ziel, null bedeutet "Dialog abgebrochen".</summary>
+    internal static Func<string?>? CompressZielFuerTest = null;
+
+    /// <summary>PDF komprimieren (v0.22.0): Systemdialog "Speichern unter" fuer die
+    /// NEUE Datei (das Original bleibt unangetastet), dann POST /api/compress und
+    /// Rueckmeldung an window.pwCompressDone(true, json) / (false, {detail}) -
+    /// Abbruch des Dialogs: pwCompressDone(null). Grosse Scans dauern laenger:
+    /// Timeout 15 Minuten, kein Proxy (WPAD-Falle wie beim Druck).</summary>
+    private static async Task CompressAsync(string did, string vorschlag, string stufe, string zielMb,
+                                            string grau, string ordner, WebView2 webView)
+    {
+        string? ziel;
+        if (CompressZielFuerTest != null)
+        {
+            ziel = CompressZielFuerTest();   // null = "Dialog abgebrochen"
+        }
+        else
+        {
+            using var dlg = new SaveFileDialog
+            {
+                Filter = "PDF-Dateien (*.pdf)|*.pdf|Alle Dateien (*.*)|*.*",
+                Title = uiSprache == "en" ? "Save compressed PDF" : "Komprimierte PDF-Datei speichern",
+                FileName = vorschlag.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)
+                    ? vorschlag : vorschlag + ".pdf",
+                RestoreDirectory = true
+            };
+            if (Directory.Exists(ordner)) dlg.InitialDirectory = ordner;   // beim Original, nicht im letzten Dialogordner
+            ziel = null;
+            if (dlg.ShowDialog() != DialogResult.OK)
+            {
+                try { await webView.CoreWebView2.ExecuteScriptAsync("window.pwCompressDone && window.pwCompressDone(null);"); }
+                catch { }
+                return;
+            }
+            ziel = dlg.FileName;
+        }
+        if (ziel == null)
+        {
+            try { await webView.CoreWebView2.ExecuteScriptAsync("window.pwCompressDone && window.pwCompressDone(null);"); }
+            catch { }
+            return;
+        }
+        try { _ = webView.CoreWebView2.ExecuteScriptAsync("window.pwCompressLaeuft && window.pwCompressLaeuft();"); }
+        catch { }
+        string script;
+        try
+        {
+            using var http = new HttpClient(new System.Net.Http.HttpClientHandler { UseProxy = false })
+            { Timeout = TimeSpan.FromMinutes(15) };
+            using var resp = await http.PostAsync($"http://127.0.0.1:{port}/api/compress/{did}",
+                new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["path"] = ziel, ["stufe"] = stufe, ["ziel_mb"] = zielMb, ["grau"] = grau
+                }));
+            var typ = resp.Content.Headers.ContentType?.MediaType ?? "";
+            var text = await resp.Content.ReadAsStringAsync();
+            string? detail = null;
+            if (!resp.IsSuccessStatusCode)
+            {
+                // FastAPI-Fehler kommt als {"detail": "..."} - nur den Text durchreichen
+                try
+                {
+                    using var fehler = JsonDocument.Parse(text);
+                    detail = fehler.RootElement.TryGetProperty("detail", out var el) ? el.ToString() : text;
+                }
+                catch { detail = text; }
+            }
+            else if (!typ.StartsWith("application/json"))
+            {
+                // Der Server liefert nur OHNE Ziel die Datei selbst - der Wrapper sendet
+                // aber immer ein Ziel. Nie Bytes als Fehlertext in die Oberfläche.
+                detail = uiSprache == "en" ? "Unexpected answer from the server (" + typ + ")" : "Unerwartete Antwort des Servers (" + typ + ")";
+            }
+            else
+            {
+                try { using var ok = JsonDocument.Parse(text); }
+                catch { detail = text; }   // kein JSON: nie als Script interpretieren
+            }
+            script = detail != null
+                ? $"window.pwCompressDone && window.pwCompressDone(false, {{\"detail\": {JsonSerializer.Serialize(detail)}}});"
+                : $"window.pwCompressDone && window.pwCompressDone(true, {text});";
+        }
+        catch (Exception ex)
+        {
+            var text = (uiSprache == "en" ? "Compression failed: " : "Komprimieren fehlgeschlagen: ") + ex.Message;
+            script = $"window.pwCompressDone && window.pwCompressDone(false, {{\"detail\": {JsonSerializer.Serialize(text)}}});";
+        }
+        try { await webView.CoreWebView2.ExecuteScriptAsync(script); }
+        catch { /* UI evtl. schon zu */ }
     }
 
     /// <summary>Seitenrand + Position in die UI-Praeferenzen schreiben:

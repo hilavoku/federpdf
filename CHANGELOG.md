@@ -1,6 +1,41 @@
 # FederPDF — Changelog
 
-Alle Versionen vom ersten Prototyp bis heute. Datum: 2026-12-25.
+Alle Versionen vom ersten Prototyp bis heute. Datum: 2026-12-27.
+
+## v0.22.0 — PDF komprimieren
+- **Neues Feature (Datei verkleinern):** „Komprimieren" in der Kopfzeile
+  hinter „Speichern unter" öffnet einen Dialog mit vier Stufen — *Verlustfrei
+  optimieren* (nur aufräumen, ohne Qualitätsänderung), *Hohe Qualität* (Bilder
+  über 200 dpi auf 150 dpi), *Ausgewogen* (über 130 dpi auf 100 dpi), *Kompakt*
+  (über 96 dpi auf 72 dpi) —, dazu die Wahl *Höchstens 5 / 10 / 25 MB* (die
+  mildeste Stufe, die unter dem Limit bleibt) und den Schalter *In Graustufen
+  umwandeln*. Die zuletzt gewählte Einstellung wird gemerkt.
+- **Das Original bleibt unangetastet:** Gearbeitet wird ausschließlich an einer
+  Kopie im Temp-Ordner; das Ergebnis wird als neue Datei gespeichert (Vorschlag
+  „Name_komprimiert.pdf" im Ordner des Originals) und ist danach das
+  Arbeitsdokument. Noch nicht gespeicherte Texte, Signaturen und OCR-Ebenen
+  sind im Ergebnis enthalten. Auch ein schreibgeschütztes Original (Mail-Anhang)
+  lässt sich so verkleinern. Ein Rückgängig ist nicht nötig — das Original liegt
+  weiter da.
+- **Klare Rückmeldung statt stiller Nichtstun:** Die Statuszeile nennt vorher →
+  nachher und Prozentsatz („27,2 MB → 2,9 MB (−89 %)"). Bringt es weniger als
+  1 % Ersparnis, wird nichts geschrieben und der Dialog sagt es („Keine
+  Ersparnis — diese Datei ist bereits kompakt"); wird die Zielgröße verfehlt,
+  steht die kleinste Stufe mit entsprechendem Hinweis.
+- **Qualität (gemessen):** Schwarz-weiß-Seiten werden verlustfrei als FAX
+  komprimiert und nie unter 150 dpi verkleinert (feiner Text zerfällt bei
+  100 dpi). Ein Bild wird nur ersetzt, wenn die Neukodierung tatsächlich
+  kleiner ist — bereits kompakte JPEGs bleiben, wie sie sind. Signaturen
+  bleiben als unverändertes Bild eingebettet. Im Graustufen-Modus werden die
+  Farbquellen eigener Texte, Formen und Markierungen mit umgestellt, damit sie
+  dauerhaft grau bleiben (nicht nur bis zur nächsten Bearbeitung).
+- **Ausschlüsse mit Hinweis im Dialog:** verschlüsselte PDFs und Dokumente mit
+  kryptografischer Unterschrift werden nicht komprimiert (die Unterschrift
+  würde entwertet). Leere Signaturfelder und die Bild-Signaturen der App sind
+  nicht betroffen.
+- **Testsuite:** 55 neue Prüfungen im Block „v0.22.0: PDF komprimieren"
+  (Original bytegleich, ungespeicherte Objekte im Ergebnis, Zielgröße,
+  Graustufen-Farbquellen, read-only, keine Temp-Reste, UI-Token); insgesamt 222.
 
 ## v0.21.60 — Der Text-Kasten folgt dem Text beim Nachbearbeiten
 - **Fehlerbehobung (Nutzer-Fund: „Text im Editor auf zwei Zeilen ergänzt —

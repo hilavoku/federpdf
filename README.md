@@ -29,8 +29,10 @@ ZIP entpacken, `FederPDF.exe` starten, fertig. Erhältlich für **x64**
 
 **FederPDF** is a free, local PDF editor for Windows with a German-language UI.
 It edits text, adds signatures (including password-protected ones), markup, shapes,
-form fields and page operations, runs offline OCR (German/English) and includes
-full-text search and an optional bring-your-own-key AI assistant. Architecture: a
+form fields and page operations, runs offline OCR (German/English), shrinks files
+through image compression (four quality levels, target size, grayscale — the original
+stays untouched), includes full-text search and an optional bring-your-own-key AI
+assistant. Architecture: a
 WebView2 shell around a bundled local FastAPI + PyMuPDF server bound to
 127.0.0.1 — nothing runs in the background, nothing leaves the machine.
 Licensed under **GNU AGPL-3.0** (see LICENSE). UI and documentation are in German.
@@ -47,6 +49,7 @@ Licensed under **GNU AGPL-3.0** (see LICENSE). UI and documentation are in Germa
 - **Formularfelder** ausfüllen und anlegen
 - **Eingebettete Bilder** verschieben, skalieren, drehen
 - **Seiten** drehen und löschen, Druckansicht, „Speichern unter“ (auch einbrennend)
+- **Komprimieren** — Datei über ihre Bilder verkleinern: vier Stufen, Zielgröße (höchstens 5 / 10 / 25 MB) oder Graustufen; das Original bleibt unangetastet, ohne Ersparnis wird nichts geschrieben
 - **OCR** — Deutsch + Englisch, vollständig lokal (Tesseract-Sprachdaten liegen bei)
 - **Suche** im Volltext aller Seiten
 - **KI-Assistent** (optional) — bring your own key: eigene Anbieter-URL + API-Schlüssel, Anfragen laufen direkt vom lokalen Server zum gewählten Anbieter

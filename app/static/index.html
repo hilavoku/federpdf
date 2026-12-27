@@ -436,6 +436,23 @@
   #ocrBox select { width:100%; margin-top:8px; background:var(--bg); color:var(--text); border:1px solid var(--border);
                    border-radius:6px; padding:7px 9px; font-size:13px; }
   #ocrBox .info { font-size:11.5px; line-height:1.5; margin-top:8px; }
+  /* ---------- Komprimieren-Dialog ---------- */
+  #kompBox .info { font-size:11.5px; line-height:1.5; margin-top:8px; }
+  #kompBox .kstufe { display:flex; align-items:flex-start; gap:9px; margin-top:7px; font-size:12.5px; color:var(--text);
+                     cursor:pointer; border-radius:6px; }
+  #kompBox .kstufe:hover { background:var(--hover); }
+  #kompBox .kstufe input { margin-top:2px; accent-color:var(--accent); flex:none; cursor:pointer; }
+  #kompBox .kstufe small { display:block; color:var(--muted); font-size:11px; line-height:1.4; }
+  #kompBox select { background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:5px;
+                    padding:1px 4px; font-size:12px; cursor:pointer; }
+  #kompBox .chk { cursor:pointer; }
+  #kompBox .chk input, #kompBox .kstufe input:disabled { accent-color:var(--accent); }
+  #kompBox .chk input:disabled { opacity:.5; }
+  #kompBox .fortschritt { height:6px; border-radius:3px; background:var(--chrome2); margin-top:10px; overflow:hidden; position:relative; }
+  #kompBox .fortschritt > div { position:absolute; top:0; left:0; height:100%; width:36%; border-radius:3px; background:var(--accent);
+                                animation: kompLauf 1.2s var(--e-standard) infinite; }
+  #kompBox button:disabled { opacity:.55; cursor:default; }
+  @keyframes kompLauf { from { transform:translateX(-100%); } to { transform:translateX(290%); } }
   /* ---------- KI-Panel (rechts, wie ein Assistent-Fenster) ---------- */
   #kiPanel { position:fixed; top:48px; right:0; bottom:0; width:380px; z-index:250; background:var(--chrome);
              border-left:1px solid var(--border); display:none; flex-direction:column;
@@ -528,6 +545,7 @@
   <button class="tbtn" onclick="document.getElementById('file').click()" title="PDF öffnen (Strg+O)"><span class="i">&#xE8E5;</span><span class="lbl">Öffnen</span></button>
   <button class="tbtn save" id="saveBtn" onclick="saveDoc()" title="Speichern (Strg+S)"><span class="i">&#xE74E;</span><span class="lbl">Speichern</span></button>
   <button class="tbtn" id="saveAsBtn" onclick="saveasClick()" title="Speichern unter" disabled><span class="i">&#xE8E7;</span><span class="lbl">Speichern unter</span></button>
+  <button class="tbtn" id="btnKomp" onclick="kompDialogOeffnen()" title="PDF verkleinern – Dateigröße reduzieren, das Original bleibt erhalten" disabled><svg width="14" height="16" viewBox="0 0 14 16" style="flex:none"><path d="M0.5 8 L5 8 M3 5.5 L5.5 8 L3 10.5 M13.5 8 L9 8 M11 5.5 L8.5 8 L11 10.5 M7 2.5 L7 13.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="lbl">Komprimieren</span></button>
   <button class="tbtn" id="prBtn" onclick="printDoc()" title="Drucken (Strg+P, mit Signaturen, Texten und Formulareinträgen)" disabled><span class="i">&#xE749;</span></button>
   <div class="sep"></div>
   <button class="tbtn" id="sigBtn" onclick="toggleSigPanel(event)" title="Signaturen verwalten – Kachel aufs Papier ziehen">
@@ -763,6 +781,27 @@
     <button id="ocrOk" class="prim">Starten</button>
     <button id="ocrCancel">Abbrechen</button>
     <button id="ocrClose" style="display:none">Schließen</button>
+  </div>
+</div>
+
+<div id="kompBox" class="miniBox" style="display:none; width:364px">
+  <div><b>PDF komprimieren</b></div>
+  <p class="info muted" style="margin:8px 0 0">Verkleinert die Datei über ihre Bilder. Das Original bleibt unangetastet – das Ergebnis wird als neue Datei gespeichert und danach geöffnet.</p>
+  <div class="info" id="kompInfo"></div>
+  <div id="kompStufen">
+    <label class="kstufe"><input type="radio" name="kompStufe" value="0"><span><b>Verlustfrei optimieren</b><small>Nur aufräumen – ohne Qualitätsänderung</small></span></label>
+    <label class="kstufe"><input type="radio" name="kompStufe" value="1"><span><b>Hohe Qualität</b><small>Bilder über 200 dpi auf 150 dpi</small></span></label>
+    <label class="kstufe"><input type="radio" name="kompStufe" value="2" checked><span><b>Ausgewogen</b><small>Bilder über 130 dpi auf 100 dpi</small></span></label>
+    <label class="kstufe"><input type="radio" name="kompStufe" value="3"><span><b>Kompakt</b><small>Bilder über 96 dpi auf 72 dpi</small></span></label>
+    <label class="kstufe"><input type="radio" name="kompStufe" value="ziel"><span><b>Höchstens</b> <select id="kompZiel"><option value="5">5 MB</option><option value="10" selected>10 MB</option><option value="25">25 MB</option></select><small>die mildeste Stufe, die darunter bleibt</small></span></label>
+  </div>
+  <label class="chk"><input type="checkbox" id="kompGrau">In Graustufen umwandeln</label>
+  <div class="info muted" id="kompFuss">Schwarz-weiß-Seiten werden nie unter 150 dpi verkleinert.</div>
+  <div class="fortschritt" id="kompFortschritt" style="display:none"><div id="kompBalken"></div></div>
+  <div class="row">
+    <button id="kompOk" class="prim">Komprimieren …</button>
+    <button id="kompCancel">Abbrechen</button>
+    <button id="kompClose" style="display:none">Schließen</button>
   </div>
 </div>
 
@@ -1111,6 +1150,19 @@ const WOERTER = {
   "Erkennt Text auf Seiten ohne Textebene (Scans, Fotos) und bettet ihn\n  unsichtbar ein: durchsuchbar, kopierbar, markierbar. Vorhandener Text bleibt unangetastet.": "Recognizes text on pages without a text layer (scans, photos) and embeds it\n  invisibly: searchable, copyable, markable. Existing text stays untouched.",
   "Deutsch + Englisch": "German + English", "Deutsch": "German", "Englisch": "English",
   "Starten": "Start", "Schließen": "Close",
+  /* Komprimieren-Dialog */
+  "Komprimieren": "Compress",
+  "PDF verkleinern – Dateigröße reduzieren, das Original bleibt erhalten": "Shrink the PDF – reduce file size, the original stays untouched",
+  "PDF komprimieren": "Compress PDF",
+  "Verkleinert die Datei über ihre Bilder. Das Original bleibt unangetastet – das Ergebnis wird als neue Datei gespeichert und danach geöffnet.": "Shrinks the file through its images. The original stays untouched – the result is saved as a new file and opened afterwards.",
+  "Verlustfrei optimieren": "Optimize losslessly", "Nur aufräumen – ohne Qualitätsänderung": "Tidy up only – no quality change",
+  "Hohe Qualität": "High quality", "Bilder über 200 dpi auf 150 dpi": "Images above 200 dpi down to 150 dpi",
+  "Ausgewogen": "Balanced", "Bilder über 130 dpi auf 100 dpi": "Images above 130 dpi down to 100 dpi",
+  "Kompakt": "Compact", "Bilder über 96 dpi auf 72 dpi": "Images above 96 dpi down to 72 dpi",
+  "Höchstens": "At most", "die mildeste Stufe, die darunter bleibt": "the gentlest step that stays below it",
+  "In Graustufen umwandeln": "Convert to grayscale",
+  "Schwarz-weiß-Seiten werden nie unter 150 dpi verkleinert.": "Black-and-white pages are never reduced below 150 dpi.",
+  "Komprimieren …": "Compress …",
   /* KI-Konfiguration + Hinzufügen */
   "KI-Konfiguration": "AI configuration",
   "Aufgabe dem Modell zuordnen. Die Schlüssel liegen nur lokal in einstellungen.json.": "Assign a model to each task. Keys are stored only locally in einstellungen.json.",
@@ -1344,6 +1396,8 @@ function openDoc(info) {
   ['saveAsBtn', 'prBtn'].forEach(id => document.getElementById(id).disabled = false);
   document.querySelectorAll('footer .sbtn').forEach(b => b.disabled = false);
   document.getElementById('btnOcr').disabled = false;
+  document.getElementById('btnKomp').disabled = false;
+  if (!kompLaeuft) kompDialogSchliessen();   // anderer Dokument: alter Dialog weg
   stat(E('Geöffnet: ' + info.name + ' (' + info.pages + ' Seiten)', 'Opened: ' + info.name + ' (' + info.pages + ' pages)'), true);
   const toc = document.getElementById('toc');
   toc.innerHTML = '';   // Reste des Leeren-Textes/Vorgaengerdokuments weg (haengten sonst als Geist ueber den Eintraegen)
@@ -4820,6 +4874,170 @@ document.getElementById('ocrOk').addEventListener('click', async () => {
   stat(ocrStop ? E('OCR abgebrochen.', 'OCR cancelled.') : E(`OCR fertig – ${zeilen} Zeilen eingebettet (nicht rückgängig machbar).`, `OCR done – ${zeilen} lines embedded (cannot be undone).`), true);
   setDirty(true);
 });
+
+/* ---------- PDF komprimieren (v0.22.0) ----------
+   Kopfzeilen-Knopf "Komprimieren" -> Dialog (#kompBox, miniBox) -> der Wrapper oeffnet
+   den Systemdialog "Speichern unter" und ruft /api/compress; das Ergebnis kommt per
+   window.pwCompressDone(status, daten) zurueck (true / false / null = Dialog abgebrochen).
+   Ohne Wrapper (Browser) laedt derselbe Knopf die Datei als Download.
+   Lehre aus PDFCrafts Problemfall #7597: KEINE Ersparnis wird klar gemeldet, mit
+   vorher -> nachher -> Prozent; das Original bleibt immer unangetastet. */
+const KOMP_NAMEN = [['Verlustfrei', 'Lossless'], ['Hohe Qualität', 'High quality'], ['Ausgewogen', 'Balanced'], ['Kompakt', 'Compact']];
+let kompLaeuft = false;
+function kompZahl(n) {
+  const v = n >= 100 ? Math.round(n) : Math.round(n * 10) / 10;
+  return sprache === 'en' ? String(v) : String(v).replace('.', ',').replace('-', '−');
+}
+function kompMB(b) { return b >= 1e6 ? kompZahl(b / 1e6) + ' MB' : kompZahl(b / 1e3) + ' KB'; }
+function kompWahl() {
+  const s = (document.querySelector('input[name=kompStufe]:checked') || {}).value || '2';
+  const ziel = s === 'ziel';
+  return { stufe: ziel ? -1 : parseInt(s, 10),
+           ziel_mb: ziel ? parseFloat(document.getElementById('kompZiel').value) : 0,
+           grau: (!ziel && s !== '0' && document.getElementById('kompGrau').checked) ? 1 : 0 };
+}
+function kompGrauSync() {   // Graustufen wirkt erst ab der 2. Stufe; bei Zielgroesse entscheidet der Server
+  const grau = document.getElementById('kompGrau');
+  grau.disabled = kompWahl().stufe <= 0;
+  grau.closest('label').style.opacity = grau.disabled ? '.5' : '';
+}
+function kompWahlSetzen(w) {
+  w = w || {};
+  const stufe = [0, 1, 2, 3].includes(w.stufe) ? w.stufe : 2;
+  const el = document.querySelector('input[name=kompStufe][value="' + (w.ziel_mb > 0 ? 'ziel' : stufe) + '"]');
+  if (el) el.checked = true;
+  const ziel = document.getElementById('kompZiel');
+  if (w.ziel_mb > 0 && Array.from(ziel.options).some(o => parseFloat(o.value) === w.ziel_mb)) ziel.value = String(w.ziel_mb);
+  document.getElementById('kompGrau').checked = !!w.grau;
+  kompGrauSync();
+}
+function kompDialogSchliessen() { document.getElementById('kompBox').style.display = 'none'; }
+function kompUiGrundzustand() {
+  const ok = document.getElementById('kompOk');
+  ok.disabled = false; ok.textContent = E('Komprimieren …', 'Compress …');
+  const cancel = document.getElementById('kompCancel');
+  cancel.disabled = false; cancel.style.display = ''; cancel.textContent = E('Abbrechen', 'Cancel');
+  document.getElementById('kompClose').style.display = 'none';
+  document.getElementById('kompFortschritt').style.display = 'none';
+}
+function kompDialogOeffnen() {
+  if (!cur || kompLaeuft) return;
+  const box = document.getElementById('kompBox');
+  kompUiGrundzustand();
+  kompWahlSetzen(prefs.komp);           // letzte Wahl (setPref('komp', ...))
+  box.style.display = 'block';
+  const r = document.getElementById('btnKomp').getBoundingClientRect();
+  box.style.left = Math.max(8, Math.min(window.innerWidth - box.offsetWidth - 8, r.left)) + 'px';
+  box.style.top = (r.bottom + 6) + 'px';
+  const info = document.getElementById('kompInfo');
+  info.textContent = '';
+  box.dataset.ordner = ''; box.dataset.alt = '';
+  fetch('/api/compress/info/' + cur.id).then(r2 => r2.json()).then(j => {
+    if (!cur || box.style.display === 'none') return;
+    if (j.gesperrt) {
+      info.innerHTML = '<span style="color:var(--danger)"></span>';
+      info.firstChild.textContent = j.gesperrt === 'signiert'
+        ? E('Dieses PDF trägt eine digitale Unterschrift – beim Verkleinern würde sie entwertet.', 'This PDF carries a digital signature – shrinking it would invalidate it.')
+        : E('Dieses PDF ist verschlüsselt – es wird nicht komprimiert.', 'This PDF is encrypted – it will not be compressed.');
+      document.getElementById('kompOk').disabled = true;
+      return;
+    }
+    let t = E('Datei: ', 'File: ') + kompMB(j.bytes) + ' · ' + j.pages + E(' Seiten', ' pages') + ' · ' + j.bilder + E(' Bilder', ' images');
+    if (!j.bilder) t += E(' – ohne Bilder: nur die verlustfreie Optimierung kann etwas bringen.', ' – no images: only the lossless optimization can help.');
+    info.textContent = t;
+    box.dataset.ordner = j.ordner || '';
+    box.dataset.alt = String(j.bytes || '');
+  }).catch(() => {});
+}
+document.querySelectorAll('input[name=kompStufe]').forEach(el => el.addEventListener('change', kompGrauSync));
+document.getElementById('kompZiel').addEventListener('change', kompGrauSync);
+document.getElementById('kompCancel').addEventListener('click', () => { if (!kompLaeuft) kompDialogSchliessen(); });
+document.getElementById('kompClose').addEventListener('click', kompDialogSchliessen);
+document.getElementById('kompOk').addEventListener('click', kompStarten);
+function kompStarten() {
+  if (!cur || kompLaeuft) return;
+  const wahl = kompWahl();
+  setPref('komp', wahl);
+  const box = document.getElementById('kompBox');
+  const ok = document.getElementById('kompOk'), cancel = document.getElementById('kompCancel');
+  const vorschlag = cur.name.replace(/\.pdf$/i, '') + '_komprimiert.pdf';
+  kompLaeuft = true;
+  ok.disabled = true; cancel.disabled = true;
+  if (window.chrome?.webview?.postMessage) {
+    // "compress|<did>|<vorschlag>|<stufe>|<ziel_mb>|<grau>|<ordner>": SaveFileDialog, dann POST im Wrapper
+    document.getElementById('kompInfo').textContent =
+      E('Ordner und Dateinamen für die komprimierte Datei wählen …', 'Choose folder and file name for the compressed file …');
+    try { window.chrome.webview.postMessage('compress|' + [cur.id, vorschlag, wahl.stufe, wahl.ziel_mb, wahl.grau, box.dataset.ordner || ''].join('|')); } catch (e) {}
+    return;
+  }
+  // Browser ohne Wrapper: dieselbe Schnittstelle, die Datei kommt als Antwort -> Download
+  const fd = new FormData();
+  fd.append('stufe', wahl.stufe); fd.append('ziel_mb', wahl.ziel_mb); fd.append('grau', wahl.grau);
+  pwCompressLaeuft();
+  fetch('/api/compress/' + cur.id, {method: 'POST', body: fd}).then(async r => {
+    if ((r.headers.get('content-type') || '').includes('json')) pwCompressDone(r.ok, await r.json());
+    else {
+      const b = await r.blob(), a = document.createElement('a');
+      a.href = URL.createObjectURL(b); a.download = vorschlag; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 8000);
+      pwCompressDone(true, {geschrieben: true, download: true, path: vorschlag, neu_bytes: b.size,
+                            stufe: wahl.stufe, grau: wahl.grau > 0});
+    }
+  }).catch(e => pwCompressDone(false, {detail: String(e)}));
+}
+window.pwCompressLaeuft = function () {   // der Wrapper meldet den Beginn der Arbeit (nach dem Systemdialog)
+  document.getElementById('kompFortschritt').style.display = '';
+  document.getElementById('kompInfo').textContent =
+    E('Wird komprimiert – bei großen Scans dauert das einige Sekunden …', 'Compressing – large scans take a few seconds …');
+};
+window.pwCompressDone = async function (status, daten) {
+  kompLaeuft = false;
+  const box = document.getElementById('kompBox');
+  const info = document.getElementById('kompInfo');
+  kompUiGrundzustand();
+  if (status == null) {                  // Systemdialog abgebrochen
+    info.textContent = '';
+    stat(E('Komprimieren abgebrochen.', 'Compression cancelled.'));
+    return;
+  }
+  if (status === false) {                // Serverfehler: detail kommt vom Server (deutsch)
+    const d = (daten && daten.detail) ? String(daten.detail) : E('Komprimieren fehlgeschlagen', 'Compression failed');
+    info.innerHTML = '<span style="color:var(--danger)"></span>';
+    info.firstChild.textContent = d;
+    stat(E('Komprimieren fehlgeschlagen: ', 'Compression failed: ') + d);
+    return;
+  }
+  const j = daten || {};
+  const vor = kompMB(j.alt_bytes != null ? j.alt_bytes : parseFloat(box.dataset.alt || '0'));
+  const nach = kompMB(j.neu_bytes);
+  const stufe = (KOMP_NAMEN[j.stufe] ? A(KOMP_NAMEN[j.stufe]) : E('Zielgröße', 'Target size'))
+                + (j.grau ? E(' + Graustufen', ' + grayscale') : '');
+  const txt = j.download ? nach : vor + ' → ' + nach + (j.prozent ? ' (' + kompZahl(-j.prozent) + ' %)' : '');
+  if (j.geschrieben) {
+    setDirty(false);
+    if (!j.download) {
+      const idx = currentPage;          // neu laden wie removePage(): neue Datei ist das Arbeitsdokument
+      const again = await fetch('/api/current');
+      if (again.ok) { openDoc(await again.json()); jumpTo(Math.min(idx, cur.pages - 1)); }
+    }
+    kompDialogSchliessen();
+    stempel('btnKomp');
+    stat(E('Komprimiert (' + stufe + '): ', 'Compressed (' + stufe + '): ') + txt
+         + (j.download ? '' : E(' – gespeichert unter: ', ' – saved as: ') + j.path)
+         + (j.ziel_erreicht === false ? E(' – Ziel nicht erreicht, das ist die kleinste Stufe.', ' – target not reached, this is the smallest step.') : ''), true);
+    return;
+  }
+  // nichts geschrieben: der Dialog bleibt offen und sagt warum (Close statt Abbrechen)
+  document.getElementById('kompCancel').style.display = 'none';
+  document.getElementById('kompClose').style.display = '';
+  if (j.grund === 'bereits_klein') {
+    info.textContent = E('Die Datei ist bereits kleiner als das Ziel (', 'The file is already smaller than the target (') + vor + ').';
+    stat(E('Bereits klein genug (', 'Already small enough (') + vor + ').', true);
+  } else {
+    info.textContent = E('Keine Ersparnis: ', 'No savings: ') + txt + E(' – diese Datei ist bereits kompakt.', ' – this file is already compact.');
+    stat(E('Keine Ersparnis – diese Datei ist bereits kompakt: ', 'No savings – this file is already compact: ') + txt);
+  }
+};
 
 /* ---------- KI-Assistent (BYOK) ---------- */
 const KI_ANBIETER = {

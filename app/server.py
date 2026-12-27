@@ -8,6 +8,7 @@ import json
 import uuid
 import base64
 import shutil
+import tempfile
 
 import pymupdf
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
@@ -34,7 +35,7 @@ os.makedirs(SIGN_DIR, exist_ok=True)
 
 app = FastAPI(title="FederPDF")
 
-APP_VERSION = "0.21.60"   # wird im Über-Dialog (Klick auf Logo/FederPDF) angezeigt
+APP_VERSION = "0.22.0"   # wird im Über-Dialog (Klick auf Logo/FederPDF) angezeigt
 
 
 @app.middleware("http")
@@ -1418,6 +1419,264 @@ def saveas(did: str, path: str, flatten: int = 0):
     except Exception as e:
         raise HTTPException(400, "Speichern unter fehlgeschlagen: " + str(e))
     return {"ok": True, "path": path, "flattened": bool(flatten)}
+
+
+# ---------- PDF komprimieren (v0.22.0) ----------
+# Voreinstellungen, gemessen an PyMuPDF 1.28.2 (27.12.2026, C:\temp\pw_komp_mess):
+#  - Farb-/Graubilder: per BICUBIC aufs Ziel-dpi herunterskalieren, aber nur wenn das
+#    Bild ueber der Schwelle liegt; danach JPEG. Je Bild gilt "nur ersetzen, wenn
+#    kleiner" (recompress_when=SMALLER) - ALWAYS kodiert auch Bilder UNTERHALB der
+#    Schwelle neu und blaeht bereits kompakte JPEGs auf (q60/150 dpi: 1,04 -> 1,84 MB).
+#  - Schwarz-weiss-Bilder: FAX (verlustfrei) und NIE unter 150 dpi - 1-bit-Text
+#    zerfaellt bei 100 dpi, bei 72 dpi ist er unleserlich (Sichtpruefung).
+#  - rewrite_images(dpi_threshold=..., dpi_target=...) (das einfache API) skaliert nur
+#    in 2er-Potenz-Schritten (300 dpi -> 150 oder 75, nie 100) - deshalb options=.
+KOMP_STUFEN = (
+    #                   Farben/Grau (Schwelle, Ziel-dpi, JPEG-q)   Schwarz-weiss (Schwelle, Ziel-dpi)
+    {"key": "verlustfrei", "farbe": None,           "bit": None},
+    {"key": "hoch",        "farbe": (200, 150, 85), "bit": (300, 200)},
+    {"key": "ausgewogen",  "farbe": (130, 100, 75), "bit": (220, 150)},
+    {"key": "kompakt",     "farbe": (96, 72, 55),   "bit": (220, 150)},
+)
+KOMP_SPEICHERN = dict(garbage=3, deflate=True, deflate_images=True, deflate_fonts=True, use_objstms=1)   # ez_save-Defaults
+KOMP_MINDEST = 0.99      # nur schreiben, wenn das Ergebnis unter 99 % des Originals liegt
+KOMP_GESPERRT = {
+    "verschluesselt": "Dieses PDF ist verschlüsselt – es wird nicht komprimiert.",
+    "signiert": "Dieses PDF trägt eine digitale Unterschrift – beim Verkleinern würde sie entwertet.",
+}
+
+
+def _komp_optionen(stufe: int):
+    """Experten-Optionen einer Stufe (PdfImageRewriterOptions)."""
+    from pymupdf import mupdf
+    o = mupdf.PdfImageRewriterOptions()
+    thr, ziel, q = KOMP_STUFEN[stufe]["farbe"]
+    for pre in ("color_lossy_image", "gray_lossy_image", "color_lossless_image", "gray_lossless_image"):
+        setattr(o, pre + "_recompress_method", mupdf.FZ_RECOMPRESS_JPEG)
+        setattr(o, pre + "_recompress_quality", str(q))
+        setattr(o, pre + "_subsample_threshold", thr)
+        setattr(o, pre + "_subsample_to", ziel)
+        setattr(o, pre + "_subsample_method", mupdf.FZ_SUBSAMPLE_BICUBIC)
+    bthr, bziel = KOMP_STUFEN[stufe]["bit"]
+    o.bitonal_image_recompress_method = mupdf.FZ_RECOMPRESS_FAX
+    o.bitonal_image_subsample_threshold = bthr
+    o.bitonal_image_subsample_to = bziel
+    o.bitonal_image_subsample_method = mupdf.FZ_SUBSAMPLE_BICUBIC
+    o.recompress_when = mupdf.FZ_RECOMPRESS_WHEN_SMALLER
+    return o
+
+
+def _komp_grauwert(farbe) -> float:
+    """Farbe (0-1-Tupel) -> Grauton. recolor() verrät seine Formel nicht; fuer die
+    Farbquellen (Marker, /C) reicht ein beliebiger Grauton, solange Quelle und
+    Erscheinungsbild denselben tragen - sonst stellte der naechste Neuaufbau
+    (_txt_ap_auffrischen beim Oeffnen! Move, Undo) die Farbe wieder her."""
+    return round(0.299 * farbe[0] + 0.587 * farbe[1] + 0.114 * farbe[2], 4)
+
+
+def _komp_gesperrt(d):
+    """'verschluesselt' | 'signiert' | None. Komprimieren schreibt die Datei komplett
+    neu: eine Verschluesselung bliebe dabei nicht sicher erhalten, eine kryptografische
+    Unterschrift wuerde entwertet. FederPDF-Signaturen sind Bild-Stempel ohne /V -
+    nicht betroffen (leere Signaturfelder ebenfalls nicht)."""
+    if d.is_encrypted or d.needs_pass:
+        return "verschluesselt"
+    try:
+        for pg in d:
+            for w in (pg.widgets() or []):
+                if w.field_type == pymupdf.PDF_WIDGET_TYPE_SIGNATURE and w.xref \
+                        and d.xref_get_key(w.xref, "V")[0] != "null":
+                    return "signiert"
+    except Exception:
+        pass
+    return None
+
+
+def _komp_bilder(d) -> int:
+    xs = set()
+    for pg in d:
+        for im in pg.get_images(full=True):
+            xs.add(im[0])
+    return len(xs)
+
+
+def _komp_bestand(d) -> tuple:
+    """(Seiten, Lesezeichen, Annotationen je Seite) - der Kandidat muss das Original
+    hierin treffen, sonst taugt er nicht (Seiten verschwunden, Objekte verloren)."""
+    ann = []
+    for pg in d:
+        ann.append(sum(1 for _ in (pg.annots() or [])))
+    return d.page_count, len(d.get_toc(simple=True)), ann
+
+
+def _komp_stempel_neu(kd):
+    """Stempel-Signaturen aus ihrer PNG-Datei neu einbetten (immer der letzte
+    Schritt einer Stufe): recolor und rewrite_images behandeln das Signaturbild
+    wie jedes andere Bild - Grau, JPEG-Umkodierung, umbenannte Ressource. Eine
+    Unterschrift bleibt aber, wie sie ist (genau so setzt sie annot_rotate)."""
+    for i in range(kd.page_count):
+        pg = kd[i]
+        for an in (pg.annots() or []):
+            nm = an.info.get("id", "") or ""
+            if not nm.startswith("PDFW-SIG:"):
+                continue
+            fname, rot = _sig_nmteilen(nm)
+            png = _sig_bytes(os.path.basename(fname))
+            if png is not None:
+                kd.xref_set_key(an.xref, "AP", f"<< /N {_bild_als_erscheinung(kd, png, rot)} 0 R >>")
+
+
+def _komp_grau(kd):
+    """Graustufen. recolor() faerbt Seiteninhalt, Bilder und alle Erscheinungsbilder
+    um - die FARBQUELLEN unserer Objekte aber nicht. Deshalb je Objekt die Quelle auf
+    Grau setzen und das Erscheinungsbild neu bauen; sonst stellte der naechste
+    Neuaufbau die Farbe wieder her (der Text waere beim Oeffnen wieder gruen).
+    Stempel-Signaturen behalten absichtlich ihr Bild - _komp_stempel_neu setzt sie
+    am Ende jeder Stufe zurueck."""
+    kd.recolor(1)
+    for i in range(kd.page_count):
+        pg = kd[i]                       # Seitenreferenz einmal ziehen (PyMuPDF-Falle 1)
+        for an in (pg.annots() or []):
+            nm = an.info.get("id", "") or ""
+            try:
+                if nm.startswith("PDFW-TXT:"):
+                    teile = nm.split(":", 5)           # maxsplit=5 wie _txt_props
+                    font, size, color = _txt_props(nm)
+                    y = _komp_grauwert(_txt_farbe01(color))
+                    teile[3] = f"{y:g},{y:g},{y:g}"
+                    nm_neu = ":".join(teile)
+                    kd.xref_set_key(an.xref, "NM", "(" + nm_neu + ")")
+                    an = pg.load_annot(an.xref)
+                    _freetext_ap_mit_abstand(kd, an, pg.rect.height,
+                                             _txt_spacing(nm_neu), _txt_leading(nm_neu))
+                elif nm.startswith("PDFW-SHAPE:"):
+                    daten = _shape_nm_teile(nm)
+                    stroke = an.colors.get("stroke") or (0, 0, 0)
+                    fill = an.colors.get("fill")
+                    ys, yf = _komp_grauwert(stroke), _komp_grauwert(fill) if fill else 0.0
+                    an.set_colors(stroke=(ys, ys, ys), fill=(yf, yf, yf) if fill else None)
+                    if daten:
+                        fuellung = str(daten.get("fuellung") or "0")
+                        fill_hex = _farbe_zu_hex((yf, yf, yf)) if (fill and fuellung not in ("", "0")) \
+                            else (_farbe_zu_hex((ys, ys, ys)) if fuellung not in ("", "0") else "0")
+                        kd.xref_set_key(an.xref, "NM", "(" + _shape_nm(
+                            daten["typ"], daten["breite"], _farbe_zu_hex((ys, ys, ys)), fill_hex,
+                            daten["deckkraft"], daten["stil"], _punkte_zu_nm(daten["typ"], daten.get("punkte") or [])) + ")")
+                    an.update()   # Standard-AP in Grau (wie _shape_anlegen)
+                elif an.type[1] in MARKUP_ART.values():
+                    stroke = an.colors.get("stroke")
+                    if stroke:
+                        y = _komp_grauwert(stroke)
+                        kd.xref_set_key(an.xref, "C", f"[{y:g} {y:g} {y:g}]")
+                        an = pg.load_annot(an.xref)
+                        r = pymupdf.Rect(an.rect)
+                        _shape_transformieren(kd, pg, an.xref, r, r)   # baut den AP aus /C neu
+            except Exception:
+                pass   # das einzelne Objekt bleibt, wie recolor es gesetzt hat
+
+
+@app.get("/api/compress/info/{did}")
+def compress_info(did: str):
+    """Daten fuer den Komprimieren-Dialog: Dateigroesse (die einzige Stelle im
+    Server, die sie liefert), Seiten, Bilder, Ordner des Originals, Ausschlussgruende."""
+    d = _doc(did)
+    path = docs[did]["path"]
+    gesperrt = _komp_gesperrt(d)
+    return {"bytes": os.path.getsize(path) if os.path.isfile(path) else 0,
+            "pages": d.page_count, "bilder": _komp_bilder(d),
+            "ordner": os.path.dirname(path), "gesperrt": gesperrt,
+            "hinweis": KOMP_GESPERRT.get(gesperrt)}
+
+
+@app.post("/api/compress/{did}")
+def compress(did: str, stufe: int = Form(-1), ziel_mb: float = Form(0), grau: int = Form(0), path: str = Form("")):
+    """PDF verkleinern. Quelle ist der RAM-Stand (ungespeicherte Texte, Signaturen,
+    OCR kommen mit); gearbeitet wird ausschliesslich an einer KOPIE im Temp-Ordner:
+    das Original bleibt unangetastet, ein read-only Original (Mail-Anhang) ist kein
+    Hindernis. ziel_mb > 0 hat Vorrang vor stufe: die mildeste Stufe, die unter dem
+    Limit bleibt (letzte Eskalation: Kompakt in Graustufen). Ohne `path` kommt die
+    Datei als Antwort zurueck (Browser-Fallback), mit `path` wird sie dorthin
+    verschoben und zum Arbeitsdokument. Ohne Ersparnis wird NICHTS geschrieben.
+    Kein Undo (verlustbehaftet) - das Original liegt aber weiter da."""
+    d = _doc(did)
+    original = os.path.normpath(docs[did]["path"])
+    gesperrt = _komp_gesperrt(d)
+    if gesperrt:
+        raise HTTPException(400, KOMP_GESPERRT[gesperrt])
+    ziel = 0.0
+    if float(ziel_mb) > 0:
+        ziel = float(ziel_mb) * 1e6
+        versuche = [(0, 0), (1, 0), (2, 0), (3, 0), (3, 1)]
+    elif 0 <= int(stufe) < len(KOMP_STUFEN):
+        s = int(stufe)
+        versuche = [(s, 1 if (int(grau) and s > 0) else 0)]
+    else:
+        raise HTTPException(400, "Unbekannte Stufe")
+    path = os.path.normpath(path) if path else ""
+    if path and path.lower() == original.lower():
+        raise HTTPException(400, "Das Original bleibt als Sicherung unveraendert – bitte anderen Namen oder Ordner wählen")
+    alt = os.path.getsize(original) if os.path.isfile(original) else 0
+    seiten, toc_n, ann_n = _komp_bestand(d)
+    if ziel and alt <= ziel:
+        return {"ok": True, "geschrieben": False, "grund": "bereits_klein", "path": None,
+                "alt_bytes": alt, "neu_bytes": alt, "prozent": 0.0, "stufe": 0, "grau": False,
+                "ziel_erreicht": True}
+    with tempfile.TemporaryDirectory(prefix="pw_komp_") as tdir:
+        zwischen = os.path.join(tdir, "zwischen.pdf")
+        d.save(zwischen, **KOMP_SPEICHERN)          # RAM-Stand; zugleich Stufe "Verlustfrei"
+        best = None
+        for s, g in versuche:
+            kand = os.path.join(tdir, f"k{s}_{g}.pdf")
+            if s == 0 and not g:
+                groesse, quelle = os.path.getsize(zwischen), zwischen
+            else:
+                kd = pymupdf.open(zwischen)
+                try:
+                    if g:
+                        _komp_grau(kd)
+                    if KOMP_STUFEN[s]["farbe"] is not None:
+                        kd.rewrite_images(options=_komp_optionen(s))
+                    if s > 0 or g:
+                        _komp_stempel_neu(kd)
+                    kd.save(kand, **KOMP_SPEICHERN)
+                finally:
+                    kd.close()
+                pr = pymupdf.open(kand)
+                try:
+                    passt = _komp_bestand(pr) == (seiten, toc_n, ann_n)
+                finally:
+                    pr.close()
+                if not passt:
+                    continue
+                groesse, quelle = os.path.getsize(kand), kand
+            best = (groesse, s, g, quelle)
+            if ziel and groesse <= ziel:
+                break
+        if best is None:
+            raise HTTPException(400, "Keine Stufe lieferte ein brauchbares Ergebnis – die Datei wurde nicht verändert")
+        neu, s, g, quelle = best
+        prozent = round((1 - neu / alt) * 100, 1) if alt else 0.0
+        antwort = {"ok": True, "alt_bytes": alt, "neu_bytes": neu, "prozent": prozent,
+                   "stufe": s, "grau": bool(g), "ziel_erreicht": (neu <= ziel) if ziel else None}
+        if neu > alt * KOMP_MINDEST:
+            return {**antwort, "geschrieben": False, "grund": "keine_ersparnis", "path": None}
+        if not path:
+            with open(quelle, "rb") as f:
+                daten = f.read()
+            name = os.path.splitext(os.path.basename(original))[0] + "_komprimiert.pdf"
+            return Response(content=daten, media_type="application/pdf",
+                            headers={"Content-Disposition": f'attachment; filename="{name}"'})
+        try:
+            shutil.move(quelle, path)
+            neu_doc = pymupdf.open(path)
+        except Exception as e:
+            raise HTTPException(400, "Komprimierte Datei konnte nicht gespeichert werden: " + str(e))
+        d.close()                     # erst jetzt: bis dahin blieb alles beim Alten
+        docs[did] = {"path": path, "doc": neu_doc}
+        undo_stacks[did] = []         # Xrefs neu geordnet, Bilder umkodiert: Undo sinnlos
+        if current.get("id") == did:
+            current["name"] = os.path.basename(path)
+        return {**antwort, "geschrieben": True, "path": path}
 
 
 @app.get("/api/download/{did}")

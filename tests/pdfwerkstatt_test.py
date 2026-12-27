@@ -1421,6 +1421,276 @@ try:
     check("Kasten: Einbrennen - Zeile 2 ist Seiteninhalt (Farbe im Pruefband)", kdunkel2 > 200,
           f"dunkel={kdunkel2}")
 
+    # ---------- v0.22.0: PDF komprimieren (Nutzer-Wunsch: Datei verkleinern) ----------
+    # Kompression arbeitet NUR auf einer Kopie im Temp: das Original bleibt bytegleich,
+    # read-only-Originale sind kein Hindernis, ohne Ersparnis wird nichts geschrieben.
+    # Stufenwerte gemessen an PyMuPDF 1.28.2 (siehe KOMP_STUFEN in server.py).
+    import io as _io, re as _re, hashlib as _hl, glob as _gl, random as _rnd
+    import pymupdf as _pm
+    from PIL import Image as _PILImage, ImageDraw as _PILD, ImageFont as _PILF
+    kp_out = os.path.join(FIXDIR, "komp_" + time.strftime("%H%M%S"))   # je Lauf eindeutig (Server haelt Dateien offen)
+    os.makedirs(kp_out, exist_ok=True)
+    kp_t0 = time.time()
+
+    def kp_mb(n):
+        return "%.2f MB" % (n / 1e6)
+
+    def kp_md5(p):
+        with open(p, "rb") as f:
+            return _hl.md5(f.read()).hexdigest()
+
+    def kp_rausch(w, h, seed):
+        rng = _rnd.Random(seed)
+        return _PILImage.merge("RGB", [_PILImage.frombytes("L", (w, h), rng.randbytes(w * h)) for _ in range(3)])
+
+    def kp_foto(w=2480, h=3508):
+        """Dokument im Foto: Farbverlauf + Korn + weisses Blatt mit Text (300 dpi)."""
+        verl = _PILImage.new("RGB", (w, h)); dv = _PILD.Draw(verl)
+        for y in range(0, h, 64):
+            t = y / h
+            dv.rectangle([0, y, w, y + 64], fill=(int(40 + 180 * t), int(90 + 60 * (1 - t)), int(160 - 120 * t)))
+        dv.rectangle([300, 600, 2180, 2900], fill=(250, 250, 250))
+        f = _PILF.load_default(size=40)
+        for i in range(28):
+            dv.text((420, 700 + i * 70), "Dokument-Zeile %02d - lesbar bis zur letzten Feinheit rnrm il1" % (i + 1),
+                    fill=(10, 10, 10), font=f)
+        return _PILImage.blend(verl, kp_rausch(w, h, 11), 0.12)
+
+    def kp_sw(w=2480, h=3508):
+        """Schwarz-weiss-Textscan 300 dpi mit Koernung (1-bit): darf nie unter 150 dpi fallen."""
+        rng = _rnd.Random(5)
+        im = _PILImage.new("L", (w, h), 255); d = _PILD.Draw(im)
+        f34, f22 = _PILF.load_default(size=34), _PILF.load_default(size=22)
+        y = 260
+        for i in range(46):
+            d.text((200, y), "Zeile %02d: Sehr feiner Scanner-Text mit duennen Strichen, rnrm il1 . : ; O0" % (i + 1),
+                   fill=0, font=f34 if i % 3 else f22)
+            y += 66
+        px = im.load()
+        for _ in range(int(w * h * 0.003)):
+            px[rng.randrange(w), rng.randrange(h)] = rng.randrange(0, 40)
+        d.ellipse([1500, 2200, 2200, 2900], outline=90, width=9)
+        return im.convert("1")
+
+    def kp_bauen(pfad):
+        d = _pm.open()
+        pg = d.new_page(width=595, height=842); b = _io.BytesIO(); kp_foto().save(b, "PNG"); pg.insert_image(pg.rect, stream=b.getvalue())
+        pg = d.new_page(width=595, height=842); b = _io.BytesIO(); kp_sw().save(b, "PNG"); pg.insert_image(pg.rect, stream=b.getvalue())
+        pg = d.new_page(width=595, height=842)
+        im = _PILImage.new("RGB", (1240, 1754), (255, 255, 255)); dd = _PILD.Draw(im)
+        dd.rectangle([0, 0, 1240, 80], fill=(32, 64, 120))
+        f18 = _PILF.load_default(size=18)
+        for i in range(22):
+            dd.rectangle([30, 120 + i * 70, 430 + (i * 53 % 500), 150 + i * 70], fill=(230, 236, 245), outline=(120, 140, 170))
+            dd.text((44, 125 + i * 70), "Zeile %d - Schriftzug im Bild, fein: rnrm il1 0O" % (i + 1), fill=(20, 20, 20), font=f18)
+        b = _io.BytesIO(); im.save(b, "JPEG", quality=60); pg.insert_image(pg.rect, stream=b.getvalue())
+        w = _pm.Widget(); w.field_type = _pm.PDF_WIDGET_TYPE_TEXT; w.field_name = "Name"
+        w.rect = _pm.Rect(60, 420, 260, 440); w.field_value = "Guido"
+        d[0].add_widget(w)
+        d.set_toc([[1, "Erste Seite", 1], [1, "Zweite", 2]])
+        d.save(pfad, deflate=True); d.close()
+
+    def kp_ann_seite(pfad):
+        d = _pm.open(pfad)
+        r = [sum(1 for _ in (d[i].annots() or [])) for i in range(d.page_count)]
+        d.close()
+        return r
+
+    def kp_blick(pfad):
+        """Datei-Blick (nicht Server-Sicht): Annotationen mit Marker, /C und AP-Text, Felder, Bilder."""
+        d = _pm.open(pfad)
+        ann, felder = [], []
+        for i in range(d.page_count):
+            pg = d[i]
+            for a in (pg.annots() or []):
+                ap = ""
+                try:
+                    m = _re.search(r"(\d+) 0 R", d.xref_get_key(a.xref, "AP")[1])
+                    if m:
+                        ap = d.xref_stream(int(m.group(1))).decode("latin-1")
+                except Exception:
+                    pass
+                ann.append({"typ": a.type[1], "nm": a.info.get("id") or "", "C": d.xref_get_key(a.xref, "C")[1],
+                            "ap": ap, "text": a.info.get("content") or ""})
+            for w in (pg.widgets() or []):
+                felder.append((w.field_name, w.field_value))
+        r = {"pages": d.page_count, "toc": d.get_toc(), "ann": ann, "felder": felder,
+             "bilder": [(im[2], im[3], im[4], im[8]) for i in range(d.page_count) for im in d.get_page_images(i, full=True)]}
+        d.close()
+        return r
+
+    def kp_offnen(pfad):
+        return requests.get(f"{BASE}/api/open", params={"q": pfad}, timeout=60).json()["id"]
+
+    def kp_komp(did, **daten):
+        return requests.post(f"{BASE}/api/compress/{did}", data=daten, timeout=600)
+
+    def kp_objekte(did):
+        """Freetext (gruen), Form (rot/gelb), Markierung (gelb), Stempel - ungespeichert im RAM."""
+        requests.post(f"{BASE}/api/annot/text/{did}", data={"page": 0, "rect": "[60,60,260,80]", "text": "Komprimier-Test",
+                                                            "size": 12, "font": "helv", "color": "0,0.6,0"}, timeout=15)
+        requests.post(f"{BASE}/api/annot/shape/{did}", data={"page": 0, "typ": "rect", "rect": "[60,300,260,380]", "breite": 2,
+                                                             "farbe": "FF0000", "fuellung": "FFFF00", "deckkraft": 100}, timeout=15)
+        requests.post(f"{BASE}/api/annot/markup/{did}", data={"page": 0, "art": "h", "quads": "[[100,200,300,215]]",
+                                                              "farbe": "FFD300", "deckkraft": 40}, timeout=15)
+        requests.post(f"{BASE}/api/stamp/{did}", data={"page": 0, "x": 300, "y": 600, "width": 140, "fname": kp_sig}, timeout=15)
+
+    kp_scan = os.path.join(kp_out, "komp_scan.pdf")
+    kp_bauen(kp_scan)
+    kp_vor = kp_md5(kp_scan)
+    # Wegwerf-Signatur fuer den Stempel (faellt unten unter die Aufraeumliste)
+    kp_sig_im = _PILImage.new("RGBA", (240, 90), (0, 0, 0, 0)); kp_ds = _PILD.Draw(kp_sig_im)
+    kp_ds.line([(10, 60), (60, 15), (90, 70), (140, 20), (230, 55)], fill=(200, 20, 20, 255), width=5)
+    kp_sb = _io.BytesIO(); kp_sig_im.save(kp_sb, "PNG")
+    r = requests.post(f"{BASE}/api/signature/upload", files={"file": ("KompSig.png", kp_sb.getvalue(), "image/png")},
+                      data={"remove_bg": "0", "name": "KompSig"}, timeout=20)
+    check("Kompression: Wegwerf-Signatur hochgeladen", r.ok, f"status={r.status_code}")
+    kp_sig = r.json().get("file") if r.ok else "KompSig.png"
+
+    # --- Info ---
+    kp_did = kp_offnen(kp_scan)
+    r = requests.get(f"{BASE}/api/compress/info/{kp_did}", timeout=30)
+    kpi = r.json() if r.ok else {}
+    check("Kompression: Info liefert Dateigroesse", r.ok and kpi.get("bytes") == os.path.getsize(kp_scan), f"status={r.status_code} {kpi}")
+    check("Kompression: Info Seiten + Bilder + Ordner", kpi.get("pages") == 3 and kpi.get("bilder") == 3 and kpi.get("ordner") == kp_out, str(kpi))
+    check("Kompression: Info nicht gesperrt", r.ok and kpi.get("gesperrt") is None and kpi.get("hinweis") is None, str(kpi))
+    kp_objekte(kp_did)
+    r = requests.get(f"{BASE}/api/hasannots/{kp_did}", timeout=30)
+    check("Kompression: 4 ungespeicherte Objekte im RAM", r.ok and r.json().get("any") is True and kp_ann_seite(kp_scan) == [0, 0, 0], r.text[:120])
+
+    # --- Stufe Kompakt in neue Datei ---
+    kp_ziel = os.path.join(kp_out, "komp_k3.pdf")
+    r = kp_komp(kp_did, stufe=3, grau=0, path=kp_ziel)
+    kpj = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    check("Kompression: Stufe Kompakt - 200 + geschrieben", r.status_code == 200 and kpj.get("geschrieben") is True, f"status={r.status_code} {str(kpj)[:200]}")
+    check("Kompression: Groessen gemeldet (Original/Ergebnis)", kpj.get("alt_bytes") == os.path.getsize(kp_scan) and kpj.get("neu_bytes") == os.path.getsize(kp_ziel), str(kpj))
+    check("Kompression: Ergebnis deutlich kleiner", kpj.get("geschrieben") is True and 0 < kpj.get("neu_bytes", 1) < os.path.getsize(kp_scan) * 0.2, f"{kp_mb(kpj.get('neu_bytes', 0))} von {kp_mb(os.path.getsize(kp_scan))}")
+    check("Kompression: Original bytegleich (MD5)", kp_md5(kp_scan) == kp_vor)
+    check("Kompression: Stufe/Graustufen/Ziel gemeldet", kpj.get("stufe") == 3 and kpj.get("grau") is False and kpj.get("ziel_erreicht") is None, str(kpj))
+    check("Kompression: Prozent plausibel", 80 < float(kpj.get("prozent", 0)) <= 100, str(kpj.get("prozent")))
+    check("Kompression: neue Datei ist Arbeitsdokument", requests.get(f"{BASE}/api/current", timeout=15).json().get("name") == "komp_k3.pdf")
+    kp_nach = kp_blick(kp_ziel)
+    check("Kompression: Seitenzahl + Lesezeichen erhalten", kp_nach["pages"] == 3 and len(kp_nach["toc"]) == 2, str(kp_nach["toc"]))
+    check("Kompression: ungespeicherte Objekte sind in der Datei", kp_ann_seite(kp_ziel) == [4, 0, 0], str(kp_ann_seite(kp_ziel)))
+    check("Kompression: Formularfeld-Wert erhalten", kp_nach["felder"] == [("Name", "Guido")], str(kp_nach["felder"]))
+    kp_ft = [a for a in kp_nach["ann"] if a["typ"] == "FreeText"]
+    check("Kompression: Freitext-Marker + Text unveraendert", bool(kp_ft) and kp_ft[0]["nm"].split(":")[3] == "0.0,0.6,0.0" and kp_ft[0]["text"] == "Komprimier-Test", str(kp_ft[:1]))
+    check("Kompression: Bilder umkodiert (JPEG/FAX)", all(b[3] in ("DCTDecode", "CCITTFaxDecode") for b in kp_nach["bilder"]), str(kp_nach["bilder"]))
+    check("Kompression: Foto auf 72 dpi (595x842)", any(b[0] == 595 and b[1] == 842 for b in kp_nach["bilder"]), str(kp_nach["bilder"]))
+    check("Kompression: Schwarz-weiss-Scan nie unter 150 dpi", any(b[2] == 1 and b[0] >= 1240 for b in kp_nach["bilder"]), str(kp_nach["bilder"]))
+    kp_st = [a for a in kp_nach["ann"] if a["typ"] == "Stamp"]
+    check("Kompression: Stempel-Bild aus der PNG (kein JPEG-Umkodieren)", bool(kp_st) and "/Img0 Do" in kp_st[0]["ap"], str([a["ap"][:60] for a in kp_st]))
+    r = requests.get(f"{BASE}/api/page/{kp_did}/0", params={"dpi": 50}, timeout=60)
+    check("Kompression: Server rendert nach Dokumentwechsel", r.status_code == 200 and r.content[:4] == b"\x89PNG", f"status={r.status_code}")
+    r = requests.get(f"{BASE}/api/annots/{kp_did}/0", timeout=30)
+    kpa = r.json() if r.ok else []
+    kp_te = [a for a in kpa if a["type"] == "text"]
+    check("Kompression: Overlay-Liste komplett (4 Objekte)", r.ok and len(kpa) == 4, f"status={r.status_code} {str(kpa)[:160]}")
+    check("Kompression: Freitext-Farbe aus dem Marker", bool(kp_te) and all(abs(kp_te[0]["color"][k] - [0, 0.6, 0][k]) < 1e-6 for k in range(3)), str(kp_te[:1]))
+    check("Kompression: Stempel in Overlay-Liste", any(a["type"] == "sign" and a["file"] == kp_sig for a in kpa), str(kpa)[:160])
+    r = requests.post(f"{BASE}/api/undo/{kp_did}", timeout=30)
+    check("Kompression: Undo-Stapel geleert", r.ok and r.json().get("undone") is False, r.text[:100])
+    kpi2 = requests.get(f"{BASE}/api/compress/info/{kp_did}", timeout=30).json()
+    check("Kompression: Info zeigt die neue Datei", kpi2.get("bytes") == os.path.getsize(kp_ziel) and kpi2.get("ordner") == kp_out, str(kpi2))
+
+    # --- keine Ersparnis: nichts schreiben ---
+    kp_kein = os.path.join(kp_out, "komp_keine.pdf")
+    r = kp_komp(kp_did, stufe=0, grau=0, path=kp_kein)
+    kpj = r.json()
+    check("Kompression: Verlustfrei auf kompakter Datei - geschrieben=false", r.ok and kpj.get("geschrieben") is False and kpj.get("grund") == "keine_ersparnis", f"status={r.status_code} {str(kpj)[:160]}")
+    check("Kompression: keine Ersparnis - KEINE Zieldatei", not os.path.exists(kp_kein))
+    check("Kompression: keine Ersparnis - Arbeitsdokument unveraendert", requests.get(f"{BASE}/api/current", timeout=15).json().get("name") == "komp_k3.pdf")
+
+    # --- Zielgroesse ---
+    kp_d2 = kp_offnen(kp_scan)
+    r = kp_komp(kp_d2, ziel_mb=100, path=os.path.join(kp_out, "komp_ziel_gross.pdf"))
+    kpj = r.json()
+    check("Kompression: Ziel weit ueber Original - bereits klein, nichts geschrieben", kpj.get("geschrieben") is False and kpj.get("grund") == "bereits_klein" and kpj.get("ziel_erreicht") is True, str(kpj))
+    kp_z20 = os.path.join(kp_out, "komp_ziel_20.pdf")
+    r = kp_komp(kp_d2, ziel_mb=20, path=kp_z20)
+    kpj = r.json()
+    check("Kompression: Ziel 20 MB - mildeste Stufe (Hohe Qualität) gewaehlt", kpj.get("geschrieben") is True and kpj.get("stufe") == 1 and kpj.get("grau") is False and kpj.get("ziel_erreicht") is True, str(kpj))
+    check("Kompression: Ziel 20 MB - Ergebnis unter Limit, Foto auf 150 dpi", os.path.getsize(kp_z20) <= 20e6 and any(b[0] == 1240 for b in kp_blick(kp_z20)["bilder"]), kp_mb(os.path.getsize(kp_z20)))
+    kp_d3 = kp_offnen(kp_scan)
+    r = kp_komp(kp_d3, ziel_mb=0.05, path=os.path.join(kp_out, "komp_ziel_klein.pdf"))
+    kpj = r.json()
+    check("Kompression: unerreichbares Ziel - kleinste Stufe, gemeldet", kpj.get("stufe") == 3 and kpj.get("ziel_erreicht") is False and kpj.get("geschrieben") is True, str(kpj))
+
+    # --- Graustufen: Farbquellen der eigenen Objekte folgen ---
+    kp_d4 = kp_offnen(kp_scan)
+    kp_objekte(kp_d4)
+    kp_grau = os.path.join(kp_out, "komp_grau.pdf")
+    r = kp_komp(kp_d4, stufe=2, grau=1, path=kp_grau)
+    kpj = r.json()
+    check("Kompression: Graustufen - 200 + geschrieben + grau", r.ok and kpj.get("geschrieben") is True and kpj.get("grau") is True, f"status={r.status_code} {str(kpj)[:160]}")
+    kpg = kp_blick(kp_grau)
+    kp_ftg = [a for a in kpg["ann"] if a["typ"] == "FreeText"][0]
+    kp_grau_farbe = kp_ftg["nm"].split(":")[3]
+    check("Kompression: Graustufen - Freitext-Marker grau (r=g=b)", len(set(kp_grau_farbe.split(","))) == 1, kp_ftg["nm"])
+    kp_m = _re.search(r"([\d.]+) ([\d.]+) ([\d.]+) rg", kp_ftg["ap"])
+    check("Kompression: Graustufen - Freitext-AP traegt dieselbe Graufarbe", bool(kp_m) and all(abs(float(kp_m.group(k)) - float(kp_grau_farbe.split(",")[0])) < 1e-3 for k in (1, 2, 3)), kp_ftg["ap"][:100])
+    kp_sh = [a for a in kpg["ann"] if a["typ"] == "Square"][0]
+    kp_shteile = kp_sh["nm"].split(":")
+    check("Kompression: Graustufen - Form-Marker (Strich + Fuellung) grau", len(kp_shteile) >= 5 and len({kp_shteile[3][j:j + 2] for j in (0, 2, 4)}) == 1 and len({kp_shteile[4][j:j + 2] for j in (0, 2, 4)}) == 1, kp_sh["nm"])
+    kp_mc = _re.search(r"\[([\d.]+) ([\d.]+) ([\d.]+)\]", kp_sh["C"] or "")
+    check("Kompression: Graustufen - Form-/C grau", bool(kp_mc) and len(set(kp_mc.groups())) == 1, kp_sh["C"])
+    kp_mk = [a for a in kpg["ann"] if a["typ"] == "Highlight"][0]
+    kp_mkc = _re.search(r"\[([\d.]+) ([\d.]+) ([\d.]+)\]", kp_mk["C"])
+    check("Kompression: Graustufen - Markierungs-/C grau + AP grau", bool(kp_mkc) and len(set(kp_mkc.groups())) == 1 and " rg" in kp_mk["ap"], f"{kp_mk['C']} | {kp_mk['ap'][:80]}")
+    kp_stg = [a for a in kpg["ann"] if a["typ"] == "Stamp"]
+    check("Kompression: Graustufen - Stempel aus der PNG (bild behalten)", bool(kp_stg) and "/Img0 Do" in kp_stg[0]["ap"], str([a["ap"][:60] for a in kp_stg]))
+    kd = _pm.open(kp_grau)
+    kpix = kd[0].get_pixmap(dpi=40, annots=False)
+    kp_farbe = max(abs(kpix.samples[i] - kpix.samples[i + 1]) + abs(kpix.samples[i + 1] - kpix.samples[i + 2]) for i in range(0, len(kpix.samples), 3 * 997))
+    kpix2 = kd[0].get_pixmap(dpi=40, annots=True, clip=_pm.Rect(300, 600, 440, 652))
+    kp_stempel = max(abs(kpix2.samples[i] - kpix2.samples[i + 1]) for i in range(0, len(kpix2.samples), 3))
+    kd.close()
+    check("Kompression: Graustufen - Seiteninhalt (Foto) ist grau", kp_farbe <= 6, str(kp_farbe))
+    check("Kompression: Graustufen - Stempel bleibt bewusst farbig", kp_stempel > 100, str(kp_stempel))
+    kp_grau_md5 = kp_md5(kp_grau)
+    kp_d5 = kp_offnen(kp_grau)      # _txt_ap_auffrischen beim Oeffnen darf nicht wieder farbig bauen
+    check("Kompression: Graustufen - beim Oeffnen stabil (Datei unveraendert)", kp_md5(kp_grau) == kp_grau_md5)
+    kpa = requests.get(f"{BASE}/api/annots/{kp_d5}/0", timeout=30).json()
+    kp_teg = [a for a in kpa if a["type"] == "text"][0]
+    check("Kompression: Graustufen - Server meldet Freitext grau", len(set(round(c, 4) for c in kp_teg["color"])) == 1, str(kp_teg["color"]))
+
+    # --- Browser-Fallback (ohne path) ---
+    kp_d6 = kp_offnen(kp_scan)
+    r = kp_komp(kp_d6, stufe=3)
+    check("Kompression: ohne Pfad kommt application/pdf", r.status_code == 200 and r.headers.get("content-type", "").startswith("application/pdf"), f"status={r.status_code} {r.headers.get('content-type')}")
+    check("Kompression: Fallback ist ein gueltiges PDF (3 Seiten)", r.content[:4] == b"%PDF" and _pm.open(stream=r.content, filetype="pdf").page_count == 3)
+    kp_d6b = kp_offnen(kp_ziel)      # bereits kompakt: Stufe 0 bringt nichts -> JSON-Meldung statt Datei
+    r = requests.post(f"{BASE}/api/compress/{kp_d6b}", data={"stufe": 0}, timeout=600)
+    check("Kompression: ohne Ersparnis im Fallback: JSON statt Datei", r.headers.get("content-type", "").startswith("application/json") and r.json().get("geschrieben") is False, r.text[:120])
+
+    # --- Ausschluesse ---
+    r = kp_komp(kp_d6, stufe=3, path=kp_scan)
+    check("Kompression: Ziel = Original -> 400 (Original bleibt als Sicherung)", r.status_code == 400 and "Sicherung" in r.text, f"status={r.status_code} {r.text[:120]}")
+    check("Kompression: Original trotz Versuch bytegleich", kp_md5(kp_scan) == kp_vor)
+    r = kp_komp(kp_d6, stufe=9, path=os.path.join(kp_out, "komp_x.pdf"))
+    check("Kompression: unbekannte Stufe -> 400", r.status_code == 400, str(r.status_code))
+    check("Kompression: keine Datei bei abgelehntem Auftrag", not os.path.exists(os.path.join(kp_out, "komp_x.pdf")))
+
+    # --- read-only Original (Mail-Anhang) ---
+    kp_ro = os.path.join(kp_out, "komp_ro.pdf")
+    shutil.copy(kp_scan, kp_ro)
+    os.chmod(kp_ro, 0o444)
+    try:
+        kp_dr = kp_offnen(kp_ro)
+        r = kp_komp(kp_dr, stufe=3, path=os.path.join(kp_out, "komp_ro_ziel.pdf"))
+        check("Kompression: read-only Original - neue Datei klappt trotzdem", r.ok and r.json().get("geschrieben") is True, f"status={r.status_code} {r.text[:160]}")
+        check("Kompression: read-only Original unveraendert", kp_md5(kp_ro) == kp_vor)
+    finally:
+        os.chmod(kp_ro, 0o666)
+
+    # --- Temp-Reste + UI ---
+    time.sleep(0.5)
+    check("Kompression: kein pw_komp_-Rest im Temp", not _gl.glob(os.path.join(TMPD, "pw_komp_*")), str(_gl.glob(os.path.join(TMPD, "pw_komp_*"))))
+    kp_html = requests.get(BASE + "/", timeout=15).text
+    check("Kompression: UI-Token in der ausgelieferten Seite (Knopf, Dialog, Rueckruf)",
+          all(t in kp_html for t in ('id="btnKomp"', 'id="kompBox"', "function kompDialogOeffnen", "window.pwCompressDone", "pwCompressLaeuft")))
+    print(f"   (Kompressionsblock: {kp_mb(os.path.getsize(kp_scan))} Original, {kp_mb(os.path.getsize(kp_ziel))} kompakt, {time.time() - kp_t0:.1f}s)")
+
     # --- Sperrzustand nach Server-Neustart (zweiter Prozess, anderer Port) ---
     PORT2 = PORT + 1
     srv2 = subprocess.Popen([EXE, "--port", str(PORT2)], creationflags=subprocess.CREATE_NO_WINDOW)
@@ -1454,7 +1724,7 @@ finally:
     sigdir = os.path.join(os.path.dirname(EXE), "signatures")
     try:
         for fn in os.listdir(sigdir):
-            if fn.startswith(("TestSig", "UndoSig", "TestSig Umbenannt", "PwSig", "DruckSig", "OrphanSig")):
+            if fn.startswith(("TestSig", "UndoSig", "TestSig Umbenannt", "PwSig", "DruckSig", "OrphanSig", "KompSig")):
                 os.remove(os.path.join(sigdir, fn))
     except Exception:
         pass

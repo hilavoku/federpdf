@@ -1733,6 +1733,351 @@ try:
           all(t in kp_html for t in ('id="btnKomp"', 'id="kompBox"', "function kompDialogOeffnen", "window.pwCompressDone", "pwCompressLaeuft")))
     print(f"   (Kompressionsblock: {kp_mb(os.path.getsize(kp_scan))} Original, {kp_mb(os.path.getsize(kp_ziel))} kompakt, {time.time() - kp_t0:.1f}s)")
 
+    # ---------- v0.22.1: Formularfelder treu - mehrzeilig, Ausrichtung, echte Schrift ----------
+    # Nutzer-Fund 27.12.2026 (DAK-Formular, 'Absender' 138x50 pt in Arial 10, mehrzeilig):
+    # "nur eine Zeile, mittig zentriert". Bis v0.22.0 war jedes Textfeld ein einzeiliges
+    # <input> fester 11-px-Schrift, und der Appearance-Stream kam aus PyMuPDFs update() -
+    # das ersetzt die Feldschrift durch Helvetica und schreibt /DA um (Comb, /Q und
+    # Auto-Groesse kann es sehr wohl - seine Masse kannte die UI nur nicht). Jetzt:
+    # /api/fields liefert die Felddefinition, der Server baut den AP selbst mit DERSELBEN
+    # Schrift und denselben Massen, die das Overlay zeigt.
+    import re as _re_f
+    fx_out = os.path.join(FIXDIR, "felder_" + time.strftime("%H%M%S"))   # je Lauf eindeutig (Server haelt Dateien offen)
+    os.makedirs(fx_out, exist_ok=True)
+    fx_pdf = os.path.join(fx_out, "formular.pdf")
+    fx_t0 = time.time()
+    fx_arial = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "arial.ttf")
+    fx_times = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "times.ttf")
+    fx_hat = os.path.isfile(fx_arial) and os.path.isfile(fx_times)   # die Schrift-Checks brauchen Windows-Schriften
+
+    def fx_bauen(pfad):
+        d = _pm.open()
+        d.new_page(width=595, height=842)
+        d.new_page(width=595, height=842)
+        fx = d[0].insert_font(fontname="FeldArial", fontfile=fx_arial) if fx_hat else 0
+        tx = d[1].insert_font(fontname="TeilArial", fontfile=fx_times) if fx_hat else 0
+        if fx_hat:
+            d[1].insert_text((72, 100), "ABC", fontsize=12, fontname="TeilArial", fontfile=fx_times)
+
+        def einfach():
+            """DAK-artige Feldschrift: einfaches TrueType mit WinAnsi (FirstChar 0, LastChar 255, FontFile2)."""
+            with open(fx_arial, "rb") as fh:
+                ttf = fh.read()
+            ff = d.get_new_xref(); d.update_object(ff, "<< >>"); d.update_stream(ff, ttf)
+            fd = d.get_new_xref()
+            d.update_object(fd, "<< /Type /FontDescriptor /FontName /ArialMT /Flags 32 /FontBBox [-665 -325 2000 1006] "
+                             f"/ItalicAngle 0 /Ascent 905 /Descent -212 /CapHeight 716 /StemV 80 /FontFile2 {ff} 0 R >>")
+            helv = _pm.Font("helv")   # Arial und Helvetica haben dieselbe Breitenmasse
+            widths = []
+            for code in range(256):
+                try:
+                    zeichen = bytes([code]).decode("cp1252")
+                    widths.append(int(round(helv.text_length(zeichen, fontsize=1) * 1000)))
+                except UnicodeDecodeError:
+                    widths.append(750)
+            sx = d.get_new_xref()
+            d.update_object(sx, "<< /Type /Font /Subtype /TrueType /BaseFont /ArialMT /FirstChar 0 /LastChar 255 "
+                             f"/Widths [{' '.join(map(str, widths))}] /Encoding /WinAnsiEncoding /FontDescriptor {fd} 0 R >>")
+            return sx
+
+        ex = einfach() if fx_hat else 0
+
+        def feld(name, re, typ=_pm.PDF_WIDGET_TYPE_TEXT, wert=None, **schluessel):
+            w = _pm.Widget()
+            w.field_type = typ
+            w.field_name = name
+            w.rect = _pm.Rect(re)
+            w.border_width = 0
+            if wert is not None:
+                w.field_value = wert
+            if typ == _pm.PDF_WIDGET_TYPE_COMBOBOX:
+                w.choice_values = ["a", "b", "c"]
+            # PyMuPDF-Falle 1: doc[page] liefert ein neues Page-Objekt - frische Seite ziehen und
+            # fuer add_widget UND widgets() dieselbe Referenz halten.
+            seite = d[0]
+            seite.add_widget(w)
+            x = next(k.xref for k in seite.widgets() if k.field_name == name and k.field_type == typ)
+            for k, v in schluessel.items():
+                d.xref_set_key(x, k, v)
+            return x
+
+        x_ref = {}
+        x_ref["Absender"] = feld("Absender", (50, 60, 250, 120), Ff="4096", DA="(/Einfach 10 Tf 0 0 0 rg)",
+                                 MK="<< /BC [0 0 0] /BG [1 1 1] >>", BS="<< /W 1 /S /S >>")
+        x_ref["Mitte"] = feld("Mitte", (50, 140, 250, 160), Q="1", DA="(1 0 0 rg /Helv 12 Tf)")
+        x_ref["Rechts"] = feld("Rechts", (50, 170, 250, 190), Q="2", DA="(/Helv 12 Tf 0 0 0 rg)")
+        x_ref["PLZ"] = feld("PLZ", (50, 200, 200, 220), Ff=str(1 << 24), MaxLen="5", DA="(/Helv 12 Tf 0 0 0 rg)")
+        x_ref["Kurz"] = feld("Kurz", (50, 230, 200, 250), MaxLen="4", DA="(/Helv 12 Tf 0 0 0 rg)")
+        x_ref["Gesperrt"] = feld("Gesperrt", (50, 260, 200, 280), wert="fest", Ff="1", DA="(/Helv 12 Tf 0 0 0 rg)")
+        x_ref["Geheim"] = feld("Geheim", (50, 290, 200, 310), Ff="8192", DA="(/Helv 12 Tf 0 0 0 rg)")
+        x_ref["Auto"] = feld("Auto", (50, 320, 200, 340), DA="(/Helv 0 Tf 0 0 0 rg)")
+        x_ref["Versteckt"] = feld("Versteckt", (50, 350, 200, 370), F="2", DA="(/Helv 12 Tf 0 0 0 rg)")
+        x_ref["Haken"] = feld("Haken", (50, 390, 64, 404), typ=_pm.PDF_WIDGET_TYPE_CHECKBOX)
+        x_ref["Auswahl"] = feld("Auswahl", (50, 450, 200, 468), typ=_pm.PDF_WIDGET_TYPE_COMBOBOX, DA="(/Helv 12 Tf 0 0 0 rg)")
+        x_ref["TypNull"] = feld("TypNull", (300, 60, 500, 120), Ff="4096", DA="(/FeldArial 10 Tf 0 0 0 rg)")
+        x_ref["Teil"] = feld("Teil", (300, 140, 500, 160), DA="(/TeilArial 12 Tf 0 0 0 rg)")
+        # Radiogruppe roh: PyMuPDFs add_widget stolpert ueber den zweiten Radioknopf desselben
+        # Namens (das Widget-Objekt kennt seinen xref nicht). Zwei Checkbox-Widgets liefern
+        # die AP-Stroeme, dann Parent mit /Ff Radio + Kids + eigene On-Zustandsnamen.
+        ra = feld("WahlA", (50, 420, 64, 434), typ=_pm.PDF_WIDGET_TYPE_CHECKBOX)
+        rb = feld("WahlB", (110, 420, 124, 434), typ=_pm.PDF_WIDGET_TYPE_CHECKBOX)
+        parent = d.get_new_xref()
+        d.update_object(parent, f"<< /FT /Btn /Ff 32768 /T (Wahl) /Kids [ {ra} 0 R {rb} 0 R ] /V /Off >>")
+        for x, on in ((ra, "Ja"), (rb, "Nein")):
+            off, yes = d.xref_get_key(x, "AP/N/Off")[1], d.xref_get_key(x, "AP/N/Yes")[1]
+            d.xref_set_key(x, "AP", f"<< /N << /Off {off} /{on} {yes} >> >>")
+            for k in ("T", "Ff", "V"):
+                d.xref_set_key(x, k, "null")
+            d.xref_set_key(x, "AS", "/Off")
+            d.xref_set_key(x, "Parent", f"{parent} 0 R")
+        liste = d.xref_get_key(d.pdf_catalog(), "AcroForm/Fields")[1]
+        liste = liste.replace(f"{ra} 0 R", "").replace(f"{rb} 0 R", "").strip("[]").split()
+        d.xref_set_key(d.pdf_catalog(), "AcroForm/Fields", "[" + " ".join(liste) + f" {parent} 0 R ]")
+        # gedrehte Seite mit einem Feld
+        pg3 = d.new_page(width=595, height=842)
+        w = _pm.Widget(); w.field_type = _pm.PDF_WIDGET_TYPE_TEXT; w.field_name = "Gedreht"
+        w.rect = _pm.Rect(50, 60, 250, 80); w.border_width = 0
+        pg3.add_widget(w)
+        pg3.set_rotation(90)
+        if fx_hat:
+            d.subset_fonts()   # aus TeilArial wird eine Teilmenge ohne die meisten Glyphen
+            for pno, name in ((0, "FeldArial"), (1, "TeilArial")):
+                t, v = d.xref_get_key(d[pno].xref, f"Resources/Font/{name}")
+                if t == "xref":
+                    d.xref_set_key(d.pdf_catalog(), f"AcroForm/DR/Font/{name}", v)
+        if ex:
+            d.xref_set_key(d.pdf_catalog(), "AcroForm/DR/Font/Einfach", f"{ex} 0 R")
+        d.save(pfad, garbage=3, deflate=True)
+        d.close()
+
+    fx_bauen(fx_pdf)
+    fx_did = requests.get(BASE + "/api/open", params={"q": fx_pdf}, timeout=30).json()["id"]
+
+    def fx_felder():
+        return requests.get(f"{BASE}/api/fields/{fx_did}", timeout=30).json()
+
+    def fx_eins(name):
+        return next((f for f in fx_felder() if f["name"] == name), {})
+
+    def fx_set(name, wert, page=0):
+        return requests.post(f"{BASE}/api/field/{fx_did}", data={"page": str(page), "name": name, "value": wert}, timeout=30)
+
+    fx_alle = fx_felder()
+    fx_by = {f["name"]: f for f in fx_alle}
+
+    # --- Beschreibung (/api/fields) ---
+    check("Felder: mehrzeiliges Feld erkannt (/Ff 4096)", fx_by.get("Absender", {}).get("multiline") is True and fx_by.get("Mitte", {}).get("multiline") is False, str(fx_by.get("Absender")))
+    check("Felder: Ausrichtung aus /Q", fx_by.get("Mitte", {}).get("align") == 1 and fx_by.get("Rechts", {}).get("align") == 2 and fx_by.get("Absender", {}).get("align") == 0,
+          str({k: fx_by.get(k, {}).get("align") for k in ("Mitte", "Rechts", "Absender")}))
+    check("Felder: Farbe aus /DA", fx_by.get("Mitte", {}).get("color") == "#ff0000" and fx_by.get("Rechts", {}).get("color") == "#000000",
+          str(fx_by.get("Mitte", {}).get("color")))
+    check("Felder: Comb + Maximallaenge", fx_by.get("PLZ", {}).get("comb") is True and fx_by.get("PLZ", {}).get("maxlen") == 5
+          and fx_by.get("Kurz", {}).get("comb") is False and fx_by.get("Kurz", {}).get("maxlen") == 4, str(fx_by.get("PLZ")))
+    check("Felder: schreibgeschuetzt / Passwort / Auto-Groesse", fx_by.get("Gesperrt", {}).get("readonly") is True
+          and fx_by.get("Geheim", {}).get("password") is True and fx_by.get("Auto", {}).get("fontsize") == 0, str(fx_by.get("Gesperrt")))
+    check("Felder: verstecktes Feld wird nicht gelistet", "Versteckt" not in fx_by, str(sorted(fx_by)))
+    check("Felder: Knopf traegt seinen Zustandsnamen", fx_by.get("Haken", {}).get("onstate") == "Yes" and fx_by.get("Haken", {}).get("an") is False,
+          str(fx_by.get("Haken")))
+    fx_wahl = sorted(f.get("onstate", "") for f in fx_alle if f["name"] == "Wahl")
+    check("Felder: Radiogruppe - je Knopf ein eigener Zustand", fx_wahl == ["Ja", "Nein"], str(fx_wahl))
+    check("Felder: Auswahlliste mit Optionen", fx_by.get("Auswahl", {}).get("options") == [["a", "a"], ["b", "b"], ["c", "c"]]
+          and fx_by.get("Auswahl", {}).get("editable") is False, str(fx_by.get("Auswahl")))
+    fx_gedreht = fx_by.get("Gedreht", {})
+    _fg = _pm.Rect(fx_gedreht.get("rect", []))
+    check("Felder: gedrehte Seite - Rechteck im gedrehten Seitenbild", fx_gedreht.get("page") == 2 and abs(_fg.x0 - 762) < 1 and abs(_fg.y0 - 50) < 1,
+          str(fx_gedreht.get("rect")))
+    if fx_hat:
+        check("Felder: Schrift aus /DA (eingebettet, Arial 10, FontFace-Name)",
+              fx_by.get("Absender", {}).get("fontsize") == 10 and fx_by.get("Absender", {}).get("basefont") == "ArialMT"
+              and fx_by.get("Absender", {}).get("fontxref", 0) > 0 and str(fx_by.get("Absender", {}).get("css", "")).startswith("'pwdoc-")
+              and abs(fx_by.get("Absender", {}).get("pitch", 0) - 1.117) < 0.005, str(fx_by.get("Absender")))
+        check("Felder: Type0-Schrift erkannt", "Arial" in str(fx_by.get("TypNull", {}).get("basefont")) and fx_by.get("TypNull", {}).get("fontxref", 0) > 0,
+              str(fx_by.get("TypNull")))
+        _fr = requests.get(f"{BASE}/api/font/file/{fx_did}/{fx_by.get('Absender', {}).get('fontxref')}", timeout=30)
+        check("Felder: Font-Endpunkt liefert die Feldschrift", _fr.status_code == 200 and _fr.content[:4] in (b"\x00\x01\x00\x00", b"true", b"OTTO", b"ttcf"),
+              f"status={_fr.status_code} {len(_fr.content)} B")
+    else:
+        print("   (Feldschrift-Checks uebersprungen: keine Windows-Schriften gefunden)")
+
+    # --- Werte setzen ---
+    fx_text = "Max Mustermann\nMusterstraße 12, 12345 Musterstadt"
+    check("Absender: mehrzeiliger Wert gesetzt", fx_set("Absender", fx_text).status_code == 200 and fx_eins("Absender").get("value") == fx_text, str(fx_eins("Absender").get("value")))
+    check("Kurz: Maximallaenge schneidet auch serverseitig ab", fx_set("Kurz", "abcdef").status_code == 200 and fx_eins("Kurz").get("value") == "abcd", str(fx_eins("Kurz").get("value")))
+    check("Geheim: Passwortfeld nimmt einen Wert", fx_set("Geheim", "geheim").status_code == 200 and fx_eins("Geheim").get("value") == "geheim")
+    _fs = fx_set("Gesperrt", "versuch")
+    check("Gesperrt: schreibgeschuetzt -> 403, Wert unveraendert", _fs.status_code == 403 and fx_eins("Gesperrt").get("value") == "fest", f"status={_fs.status_code} {fx_eins('Gesperrt').get('value')}")
+    check("Auswahl: Wert ausserhalb der Liste -> 400", fx_set("Auswahl", "zzz").status_code == 400)
+    check("Auswahl: gueltiger Wert", fx_set("Auswahl", "b").status_code == 200 and fx_eins("Auswahl").get("value") == "b", str(fx_eins("Auswahl").get("value")))
+    check("Unbekanntes Feld -> 404", fx_set("GibtEsNicht", "x").status_code == 404)
+    for _n, _v in (("Mitte", "Mitte"), ("Rechts", "Rechts"), ("PLZ", "12345"), ("Auto", "Automatisch"), ("TypNull", "Typ Null"), ("Teil", "Abcü"), ("Gedreht", "gedreht")):
+        fx_set(_n, _v, page=2 if _n == "Gedreht" else 0)
+    fx_lang = "Dies ist eine sehr lange Zeile, die im Feld umbrechen muss, damit man sie komplett lesen kann, und noch ein Satz hinter dem Punkt."
+    fx_set("Absender", fx_lang)
+
+    # --- Datei-Blick (Speichern unter; das gespeicherte Dokument ist danach das Arbeitsdokument) ---
+    fx_blick_pdf = os.path.join(fx_out, "formular_gefuellt.pdf")
+    _r = requests.get(BASE + f"/api/saveas/{fx_did}", params={"path": fx_blick_pdf, "flatten": "0"}, timeout=60)
+    check("Felder: Speichern unter ok", _r.status_code == 200, f"status={_r.status_code} {_r.text[:120]}")
+
+    def fx_speichern():
+        _s = requests.post(BASE + f"/api/save/{fx_did}", timeout=60)
+        return _s.status_code == 200
+
+    def fx_blick(name):
+        """Datei-Sicht eines Feldes: dict(V, DA, Stream, FontXrefs, rect)."""
+        dd = _pm.open(fx_blick_pdf)
+        out = {}
+        for pg in dd:
+            for w in pg.widgets():
+                if w.field_name == name and "rect" not in out:
+                    out["rect"] = tuple(w.rect)
+                    out["wert"] = "" if w.field_value is None else str(w.field_value)
+                    out["DA"] = dd.xref_get_key(w.xref, "DA")[1]
+                    out["AS"] = dd.xref_get_key(w.xref, "AS")[1]
+                    t_n, v_n = dd.xref_get_key(w.xref, "AP/N")
+                    out["stream"] = ""
+                    out["fonts"] = []
+                    if t_n == "xref":
+                        ax = int(v_n.split()[0])
+                        out["stream"] = (dd.xref_stream(ax) or b"").decode("latin-1")
+                        out["fonts"] = _re_f.findall(r"(\d+) 0 R", dd.xref_get_key(ax, "Resources")[1])
+                    if "Parent" in dd.xref_object(w.xref, compressed=False):
+                        px = int(dd.xref_get_key(w.xref, "Parent")[1].split()[0])
+                        out["V_parent"] = dd.xref_get_key(px, "V")[1]
+        dd.close()
+        return out
+
+    def fx_tinte(name, rand_pt=2.5):
+        """Umschliessendes Rechteck der Tinte (Pixel < 128) INNERHALB des Feldes in pt, relativ zur Feld-Oberkante links."""
+        dd = _pm.open(fx_blick_pdf)
+        w = next(k for k in dd[0].widgets() if k.field_name == name)
+        r = _pm.Rect(w.rect)
+        innen = _pm.Rect(r.x0 + rand_pt, r.y0 + rand_pt, r.x1 - rand_pt, r.y1 - rand_pt)
+        # RGB messen: MuPDF macht aus reinem Rot in DeviceGray ein Grau 129 - eine
+        # Grau-Schwelle wuerde farbigen Text uebersehen. Tinte = irgendein Kanal < 128.
+        pix = dd[0].get_pixmap(matrix=_pm.Matrix(4, 4), clip=innen, annots=True)
+        dd.close()
+        x0, y0, x1, y1 = 10 ** 6, 10 ** 6, -1, -1
+        for yy in range(pix.height):
+            zeile = pix.samples[yy * pix.width * 3:(yy + 1) * pix.width * 3]
+            dunkel = [xx for xx in range(pix.width) if min(zeile[3 * xx:3 * xx + 3]) < 128]
+            if dunkel:
+                y0 = min(y0, yy); y1 = max(y1, yy)
+                x0 = min(x0, dunkel[0]); x1 = max(x1, dunkel[-1] + 1)
+        if x1 < 0:
+            return None
+        return (rand_pt + x0 / 4, rand_pt + y0 / 4, rand_pt + (x1 + 1) / 4, rand_pt + (y1 + 1) / 4)
+
+    fx_tm = lambda s: [(float(a), float(b)) for a, b in _re_f.findall(r"1 0 0 1 ([\d.-]+) ([\d.-]+) Tm", s)]
+    fx_a = fx_blick("Absender")
+    check("Absender: /V steht in der Datei", fx_a.get("wert") == fx_lang, str(fx_a.get("wert"))[:80])
+    check("Absender: /DA unveraendert - die Feldschrift bleibt", fx_a.get("DA") == "/Einfach 10 Tf 0 0 0 rg", str(fx_a.get("DA")))
+    if fx_hat:
+        _d0 = _pm.open(fx_pdf)
+        _ex = int(_d0.xref_get_key(_d0.pdf_catalog(), "AcroForm/DR/Font/Einfach")[1].split()[0])
+        _d0.close()
+        check("Absender: AP zeichnet in der Feldschrift (kein Helvetica-Tausch)", str(_ex) in (fx_a.get("fonts") or []) and "/Helv" not in fx_a.get("stream", "") and "(Dies ist" in fx_a.get("stream", ""),
+              f"fonts={fx_a.get('fonts')} soll={_ex}")
+    fx_zeilen = fx_tm(fx_a.get("stream", ""))
+    check("Absender: langer Text bricht um - mindestens 3 Zeilen", len(fx_zeilen) >= 3, str(fx_zeilen))
+    _h = fx_a["rect"][3] - fx_a["rect"][1]
+    check("Absender: Zeilen beginnen OBEN (erste Grundlinie 2 pt + Aufstieg unter der Oberkante, Raster 11,17 pt)",
+          len(fx_zeilen) >= 2 and abs((_h - fx_zeilen[0][1]) - (2 + 0.905 * 10)) < 0.35 and abs((fx_zeilen[0][1] - fx_zeilen[1][1]) - 11.17) < 0.2,
+          f"h={_h} tm={fx_zeilen[:2]}")
+    fx_tms = _re_f.findall(r"\((.*?)\) Tj", fx_a.get("stream", ""))
+    check("Absender: jede AP-Zeile passt in die Feldbreite", all(_pm.get_text_length(t, fontname="helv", fontsize=10) <= (fx_a["rect"][2] - fx_a["rect"][0]) - 4 + 0.05 for t in fx_tms),
+          str([round(_pm.get_text_length(t, fontname="helv", fontsize=10), 1) for t in fx_tms]))
+
+    fx_set("Absender", "Nur eine Zeile")
+    fx_speichern()   # in place: die Blick-Datei ist seit Speichern-unter das Arbeitsdokument
+    fx_a = fx_blick("Absender")
+    _ti = fx_tinte("Absender")
+    check("Absender: Pixel - eine Zeile sitzt oben, der Rest des Felds ist frei", _ti is not None and _ti[1] < 5 and _ti[3] < 16 and (_h - 2.5) - _ti[3] > 30,
+          f"tinte={_ti} hoehe={_h}")
+
+    fx_m = fx_blick("Mitte")
+    _tw = _pm.get_text_length("Mitte", fontname="helv", fontsize=12)
+    fx_mt = fx_tm(fx_m.get("stream", ""))
+    check("Mitte: /Q=1 - Text in der Feldmitte", len(fx_mt) == 1 and abs(fx_mt[0][0] - (2 + (196 - _tw) / 2)) < 0.3, f"tm={fx_mt} erwartet={2 + (196 - _tw) / 2:.2f}")
+    _ti = fx_tinte("Mitte")
+    check("Mitte: Pixel - Tinte mittig", _ti is not None and abs((_ti[0] + _ti[2]) / 2 - 100) < 2.5, f"tinte={_ti}")
+    check("Mitte: Textfarbe aus /DA (rot)", "1 0 0 rg" in fx_m.get("stream", ""), fx_m.get("stream", "")[:80])
+    fx_r = fx_blick("Rechts")
+    _tw = _pm.get_text_length("Rechts", fontname="helv", fontsize=12)
+    fx_rt = fx_tm(fx_r.get("stream", ""))
+    check("Rechts: /Q=2 - Text am rechten Rand", len(fx_rt) == 1 and abs(fx_rt[0][0] - (2 + 196 - _tw)) < 0.3, f"tm={fx_rt}")
+    _ti = fx_tinte("Rechts")
+    check("Rechts: Pixel - Tinte rechts", _ti is not None and abs(_ti[2] - 198) < 2.5, f"tinte={_ti}")
+
+    fx_p = fx_blick("PLZ")
+    fx_pt = fx_tm(fx_p.get("stream", ""))
+    _zelle = 146 / 5   # Feldbreite 150 - 2 x 2 pt Rand
+    check("PLZ: Comb - ein Zeichen je Zelle ueber die ganze Breite", len(fx_pt) == 5 and all(abs((fx_pt[i + 1][0] - fx_pt[i][0]) - _zelle) < 1.2 for i in range(4)),
+          f"tm={[round(t[0], 1) for t in fx_pt]} zelle={_zelle:.1f}")
+    _ti = fx_tinte("PLZ")
+    # Zelle 29,2 pt breit, Ziffer 6,67 pt: erstes Zeichen zentriert in Zelle 1 (Tinte ab ~13,3), letztes endet bei ~136,7
+    check("PLZ: Pixel - Zeichen verteilt statt links gestaucht", _ti is not None and 10 < _ti[0] < 17 and 132 < _ti[2] < 140, f"tinte={_ti}")
+
+    fx_k = fx_blick("Kurz")
+    check("Kurz: /V abgeschnitten auf MaxLen", fx_k.get("wert") == "abcd", str(fx_k.get("wert")))
+    fx_g = fx_blick("Gesperrt")
+    check("Gesperrt: Wert in der Datei unveraendert", fx_g.get("wert") == "fest", str(fx_g.get("wert")))
+    fx_au = fx_blick("Auto")
+    _tf = _re_f.findall(r"/F ([\d.]+) Tf", fx_au.get("stream", ""))
+    check("Auto: Schriftgroesse 0 wird zur Pasform (passt in Hoehe und Breite)", len(_tf) >= 1 and 0 < float(_tf[0]) <= 16 / 1.117 + 0.01
+          and _pm.get_text_length("Automatisch", fontname="helv", fontsize=float(_tf[0])) <= 196.05, str(_tf))
+    if fx_hat:
+        fx_tn = fx_blick("TypNull")
+        check("TypNull: Type0-Schrift als Glyph-ID-Hexstrings", bool(_re_f.search(r"/F [\d.]+ Tf <[0-9A-F]{4,}> Tj", fx_tn.get("stream", ""))) and "(Typ Null)" not in fx_tn.get("stream", ""),
+              fx_tn.get("stream", "")[-160:])
+        # Die per subset_fonts erzeugte Teilmenge hat keine brauchbare cmap mehr: Feldschrift gilt als
+        # nicht eingebettet -> AP und Overlay zeigen denselben Familien-Ersatz (Times), kein Tofu.
+        _d1 = _pm.open(fx_pdf)
+        _tx = _d1.xref_get_key(_d1.pdf_catalog(), "AcroForm/DR/Font/TeilArial")[1].split()[0]
+        _d1.close()
+        fx_tl = fx_blick("Teil")
+        check("Teil: unbrauchbare Teilmenge -> Familien-Ersatz in AP und Beschreibung (kein Tofu)",
+              _tx not in (fx_tl.get("fonts") or []) and "(Abc" in fx_tl.get("stream", "") and fx_tinte("Teil") is not None
+              and fx_by.get("Teil", {}).get("fontxref") == 0 and "Times" in str(fx_by.get("Teil", {}).get("css")),
+              f"fonts={fx_tl.get('fonts')} teil={_tx} css={fx_by.get('Teil', {}).get('css')}")
+    fx_gd = fx_blick("Gedreht")
+    check("Gedreht: Feld auf gedrehter Seite gesetzt", fx_gd.get("wert") == "gedreht" and "(gedreht)" in fx_gd.get("stream", ""), str(fx_gd.get("wert")))
+
+    # --- Knöpfe, Undo, leeren ---
+    check("Haken: an ueber Zustandsnamen", fx_set("Haken", "Yes").status_code == 200 and fx_eins("Haken").get("an") is True)
+    check("Haken: aus ueber 'Off'", fx_set("Haken", "Off").status_code == 200 and fx_eins("Haken").get("an") is False)
+    fx_set("Wahl", "Ja")
+    _wa = {f.get("onstate"): f.get("an") for f in fx_felder() if f["name"] == "Wahl"}
+    check("Wahl: Radiogruppe - 'Ja' waehlt genau diesen Knopf", _wa == {"Ja": True, "Nein": False}, str(_wa))
+    fx_set("Wahl", "Nein")
+    _wa = {f.get("onstate"): f.get("an") for f in fx_felder() if f["name"] == "Wahl"}
+    check("Wahl: Radiogruppe - 'Nein' wechselt den Knopf", _wa == {"Ja": False, "Nein": True}, str(_wa))
+    fx_speichern()   # in place: die Blick-Datei ist seit Speichern-unter das Arbeitsdokument
+    _wb = fx_blick("Wahl")
+    check("Wahl: Datei - /V am Elternfeld, /AS je Knopf", str(_wb.get("V_parent")).lstrip("/") == "Nein" and str(_wb.get("AS")).lstrip("/") == "Off",
+          str({k: v for k, v in _wb.items() if k in ("V_parent", "AS")}))
+    check("Wahl: ungueltiger Zustandsname aendert nichts", fx_set("Wahl", "Vielleicht").status_code == 200 and {f.get("onstate"): f.get("an") for f in fx_felder() if f["name"] == "Wahl"} == {"Ja": False, "Nein": True})
+    _u = requests.post(f"{BASE}/api/undo/{fx_did}", timeout=30).json()
+    check("Undo: Radiognopf zurueck", _u.get("undone") and {f.get("onstate"): f.get("an") for f in fx_felder() if f["name"] == "Wahl"} == {"Ja": True, "Nein": False}, str(_u))
+
+    fx_set("Mitte", "Eins")
+    fx_set("Mitte", "Zwei")
+    check("Undo: Feldwert zurueck", requests.post(f"{BASE}/api/undo/{fx_did}", timeout=30).json().get("undone") and fx_eins("Mitte").get("value") == "Eins", str(fx_eins("Mitte").get("value")))
+    fx_speichern()   # in place: die Blick-Datei ist seit Speichern-unter das Arbeitsdokument
+    check("Undo: AP zeigt wieder den alten Text", "(Eins)" in fx_blick("Mitte").get("stream", "") and "Zwei" not in fx_blick("Mitte").get("stream", ""), fx_blick("Mitte").get("stream", "")[-120:])
+    fx_set("Mitte", "")
+    fx_speichern()   # in place: die Blick-Datei ist seit Speichern-unter das Arbeitsdokument
+    _leer = fx_blick("Mitte")
+    check("Leeren: /V leer, AP ohne Text", _leer.get("wert") in ("", None) and " Tj" not in _leer.get("stream", ""), str({k: _leer.get(k) for k in ("wert", "stream")}))
+    check("Teil: Wert mit Umlaut in /V", fx_blick("Teil").get("wert") == "Abcü" and fx_eins("Teil").get("value") == "Abcü", str(fx_blick("Teil").get("wert")))
+
+    # --- UI ---
+    fx_html = requests.get(BASE + "/", timeout=15).text
+    check("Felder: UI-Token in der ausgelieferten Seite (Textarea, Feldstil, Schrift-Laden mit url())",
+          all(t in fx_html for t in ("function feldStilAnwenden", "function feldFontsLaden", "f.multiline ? 'textarea' : 'input'",
+                                     "url(/api/font/file/", "function feldGroesse", "inp.readOnly = true")))
+    print(f"   (Formularfeld-Block: {len(fx_alle)} Felder, {time.time() - fx_t0:.1f}s)")
+
     # --- Sperrzustand nach Server-Neustart (zweiter Prozess, anderer Port) ---
     PORT2 = PORT + 1
     srv2 = subprocess.Popen([EXE, "--port", str(PORT2)], creationflags=subprocess.CREATE_NO_WINDOW)

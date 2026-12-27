@@ -172,7 +172,7 @@
   .thumb { transition: transform var(--d1) var(--e-standard), box-shadow var(--d1) var(--e-standard); }
   .thumb:hover { transform: translateY(-2px); box-shadow: 0 4px 10px rgba(0,0,0,.4); }
   .thumb.stagger { animation: tileIn var(--d3) var(--e-out) both; animation-delay: calc(var(--i, 0) * 30ms); }
-  .winput input { transition: border-color var(--d1) var(--e-standard); }
+  .winput { transition: border-color var(--d1) var(--e-standard), background-color var(--d1) var(--e-standard); }
   .undoSpin { animation: undoSpin var(--d2) var(--e-out); }
   .stempel { position:fixed; z-index:500; width:36px; height:36px; border-radius:50%; background:var(--ok);
              color:#08131c; font-size:20px; display:flex; align-items:center; justify-content:center;
@@ -292,10 +292,23 @@
   .annot .ro:active, .imgobj .ro:active { cursor:grabbing; }
   .imgobj { background-size:100% 100%; background-repeat:no-repeat; }
   .annot.txtobj { overflow:hidden; padding:1px 2px; background:rgba(255,255,255,.01); white-space:pre-wrap; }
-  .winput { position:absolute; z-index:3; }
-  .winput input { width:100%; height:100%; border:1px solid var(--feld-border); background:rgba(255,255,244,.93);
-                  font-size:inherit; padding:1px 3px; border-radius:1px; }
-  .winput input:focus { outline:2px solid var(--accent); background:white; }
+  /* Formularfelder (v0.22.1): Der Kasten traegt die Feld-Markierung der App (Rahmen/Flaeche);
+     das SteuerElement darin ist transparent und folgt der FELD-Definition - Schrift, Groesse,
+     Ausrichtung, Zeilenraster kommen vom Server (feldStilAnwenden), damit Overlay und Datei
+     (Appearance-Stream) denselben Schnitt zeigen. Mehrzeilige Felder sind eine textarea:
+     bricht um, Enter = neue Zeile, Text beginnt OBEN (einzeilige Felder bleiben <input> =
+     senkrecht zentriert, wie im PDF). */
+  .winput { position:absolute; z-index:4; box-sizing:border-box; border:1px solid var(--feld-border);
+            background:rgba(255,255,244,.93); border-radius:1px; }
+  .winput input, .winput textarea, .winput select { display:block; width:100%; height:100%; margin:0; padding:0;
+                  border:0; background:transparent; color:inherit; font:inherit; font-size:inherit;
+                  line-height:inherit; outline:none; box-sizing:border-box; border-radius:0; }
+  .winput textarea { resize:none; overflow:hidden; white-space:pre-wrap; }
+  .winput select { cursor:pointer; }
+  .winput:focus-within { border-color:var(--accent); background:#fff; box-shadow:0 0 0 1px var(--accent); }
+  .winput.check { border-color:transparent; background:transparent; }   /* Knöpfe: das native Control IST die Markierung */
+  .winput.check:focus-within { background:transparent; box-shadow:none; }
+  .winput.check input { width:100%; height:100%; margin:0; cursor:pointer; accent-color:var(--accent); }
 
   /* ---------- Panels: Seitenvorschau & Seitenleiste (Seite unabhaengig waehlbar) ---------- */
   #viewer { order:10; }
@@ -1525,7 +1538,8 @@ function kOfZoom() { return BASE_DPI * zoom / 72; }
 function reposition(el, k) {
   if (el.classList.contains('txtspan')) { textspanForm(el, k); return; }   // Textebene: Form + scaleX neu
   if (el._pdfRect) positionRect(el, el._pdfRect, k);
-  if (el._fs != null) el.style.fontSize = (el.classList.contains('winput') ? Math.max(9, el._fs * k / 1.1) : el._fs * k) + 'px';
+  if (el.classList.contains('winput')) { if (el._f) feldStilAnwenden(el, k); }   // Formularfeld: Schrift/Raster/Abstand aus der Felddefinition, am Massstab k
+  else if (el._fs != null) el.style.fontSize = (el._fs * k) + 'px';
   if (el._ls != null) el.style.letterSpacing = (el._ls * k) + 'px';   // Zeichenabstand MIT skalieren (Zoom-Drift-Falle v0.21.55: stand auf Bau-k, gesperrte Texte liefen nach Zoom zu kurz und "rutschten" in falsche Formularzellen)
   if (el._annot && (el._annot.type === 'shape' || el._annot.type === 'markup'))
     shapeObjZeichnen(el, el._annot, k);   // Strichdicke/Quads/Innenleben skalieren mit
@@ -2749,7 +2763,10 @@ async function ladeDocFonts() {
     o.textContent = f.name + (f.subset ? E(' (Teilmenge)', ' (subset)') : '');
     gr.appendChild(o);
     if (!document.fonts.check('12px pwdoc-' + f.xref)) {
-      const ff = new FontFace('pwdoc-' + f.xref, `/api/font/file/${cur.id}/${f.xref}`);
+      // Quelle MUSS url(...) sein: ein nackter Pfad scheitert in Chromium mit
+      // "could not be parsed as a value list" - bis v0.22.1 luden die Dokument-Schriften
+      // deshalb nie, die Vorschau fiel still auf die Ersatzschrift zurueck.
+      const ff = new FontFace('pwdoc-' + f.xref, `url(/api/font/file/${cur.id}/${f.xref})`);
       ff.load().then(geladen => document.fonts.add(geladen)).catch(() => {});
     }
   }
@@ -3310,18 +3327,115 @@ sigDropViewer.addEventListener('drop', async (ev) => {
   await placeSignature(page, px, py);
 });
 
-/* ---------- Formularfelder ---------- */
+/* ---------- Formularfelder (v0.22.1: die Felddefinition ist die Wahrheit) ----------
+   Der Server liest je Feld Schrift, Groesse, Ausrichtung, Mehrzeiligkeit und
+   Maximallange aus /DA /Q /Ff /MaxLen (/api/fields) und baut beim Speichern den
+   Appearance-Stream mit DENSELBEN Massen. Das Overlay spiegelt sie (pt x k = px).
+   Bis v0.22.0 war jedes Textfeld ein einzeiliges <input> fester Schrift (Nutzer-Fund
+   27.12.2026: DAK-Formular, 'Absender' mehrzeilig -> "nur eine Zeile, mittig
+   zentriert"). ALLE px-abhaengigen Stile eines Felds setzt NUR feldStilAnwenden -
+   reposition ruft es beim Zoom (Zoom-Drift-Falle v0.21.55). */
 let fieldCache = [];
+const FELD_PAD = 2;                  // Textabstand vom Feldrand in pt - identisch zu FELD_PAD im Server
+const feldFontGeladen = new Set();   // '<did>|<xref>': eingebettete Feldschrift schon als FontFace angefragt
+function feldAnzeige(f) {
+  if (f.type === 'CheckBox' || f.type === 'RadioButton')
+    return fieldCache.some(g => g.name === f.name && g.an) ? '☑' : '☐';
+  return String(f.value || '').replace(/\r\n?/g, '\n').replace(/\n/g, ' ⏎ ') || E('(leer)', '(empty)');
+}
 async function loadFieldSummary() {
   const box = document.getElementById('fields');
-  const r = await fetch('/api/fields/' + cur.id);
-  fieldCache = await r.json();
+  let liste = [];
+  try { const r = await fetch('/api/fields/' + cur.id); const j = await r.json(); if (Array.isArray(j)) liste = j; } catch (e) { liste = []; }
+  fieldCache = liste;   // Serverfehler darf nie stillen Funktod bedeuten (Falle 18)
   if (!fieldCache.length) { box.textContent = E('Dieses Dokument hat keine Formularfelder.', 'This document has no form fields.'); box.className='muted'; return; }
   box.className = ''; box.innerHTML = '';
+  const gesehen = new Set();
   for (const f of fieldCache) {
+    if (f.type === 'Signature' || f.type === 'Button' || gesehen.has(f.name)) continue;   // Radiogruppen: ein Eintrag je Feld
+    gesehen.add(f.name);
     const div = document.createElement('div'); div.className = 'field';
-    div.innerHTML = f.name + ' <b>' + (f.value || E('(leer)', '(empty)')) + '</b> <span class="muted">' + E('(S.', '(p.') + (f.page+1) + ')</span>';
+    const b = document.createElement('b'); b.textContent = feldAnzeige(f);
+    const s = document.createElement('span'); s.className = 'muted'; s.textContent = ' ' + E('(S.', '(p.') + (f.page + 1) + ')';
+    div.append(f.name + ' ', b, s);   // Feldnamen/-werte sind Text, niemals HTML
     box.appendChild(div);
+  }
+}
+function feldFontsLaden(fields) {
+  // Eingebettete Schriften der Felder als FontFace ('pwdoc-<xref>' = der Name im CSS-Stack des Servers)
+  for (const f of fields) {
+    if (!f.fontxref) continue;
+    const schluessel = cur.id + '|' + f.fontxref;
+    if (feldFontGeladen.has(schluessel)) continue;
+    feldFontGeladen.add(schluessel);
+    // Quelle als url(...) - ein nackter Pfad ist fuer Chromium kein gueltiger FontFace-Wert
+    const ff = new FontFace('pwdoc-' + f.fontxref, `url(/api/font/file/${cur.id}/${f.fontxref})`);
+    ff.load().then(g => { document.fonts.add(g); feldAlleNeuStil(); }).catch(() => {});   // nach dem Laden: Auto-Groesse/Raster neu rechnen
+  }
+}
+function feldAlleNeuStil() {
+  document.querySelectorAll('.winput').forEach(d => {
+    const img = d.closest('.pagewrap')?.querySelector('img');
+    if (d._f && img && img.dataset.k) feldStilAnwenden(d, parseFloat(img.dataset.k));
+  });
+}
+function feldZeilenZahl(f, inp, groesse) {
+  // Zeilen eines mehrzeiligen Texts, wie der Server sie bricht (Wortumbruch, ueberlange Woerter zeichenweise)
+  const innen = (f.rect[2] - f.rect[0]) - 2 * FELD_PAD;
+  _textmesser.font = (inp.style.fontWeight || 'normal') + ' ' + groesse + 'px ' + inp.style.fontFamily;
+  const breite = s => _textmesser.measureText(s).width;
+  let n = 0;
+  for (const logisch of inp.value.replace(/\r\n?/g, '\n').split('\n')) {
+    let rest = logisch;
+    for (;;) {
+      n++;
+      if (breite(rest) <= innen + 0.01 || rest.length <= 1) break;
+      let lo = 1, hi = rest.length - 1;
+      while (lo < hi) { const m = (lo + hi + 1) >> 1; if (breite(rest.slice(0, m)) <= innen + 0.01) lo = m; else hi = m - 1; }
+      if (rest[lo] !== ' ') { const sp = rest.lastIndexOf(' ', lo - 1); if (sp > 0) { rest = rest.slice(sp + 1); continue; } rest = rest.slice(lo); }
+      else rest = rest.slice(lo + 1);
+    }
+  }
+  return n;
+}
+function feldGroesse(f, inp) {
+  // Schriftgroesse in pt: fest (/DA) oder "auto" wie im Server (_feld_groesse)
+  if (f.fontsize > 0) return f.fontsize;
+  const h = (f.rect[3] - f.rect[1]) - 2 * FELD_PAD, b = (f.rect[2] - f.rect[0]) - 2 * FELD_PAD;
+  const nachHoehe = h / f.pitch;
+  if (f.comb) return Math.min(12, nachHoehe);
+  if (!f.multiline) {
+    _textmesser.font = (inp.style.fontWeight || 'normal') + ' 100px ' + inp.style.fontFamily;
+    const w = inp.value ? _textmesser.measureText(inp.value).width : 0;
+    return Math.max(1, Math.min(nachHoehe, w > 0 ? b * 100 / w : nachHoehe));
+  }
+  let s = Math.min(12, nachHoehe);
+  while (s > 4 && feldZeilenZahl(f, inp, s) * s * f.pitch > h) s -= 0.5;
+  return Math.max(4, s);
+}
+function feldStilAnwenden(d, k) {
+  const f = d._f, inp = d.firstElementChild;
+  if (!f || !inp) return;
+  const pad = FELD_PAD * k;
+  if (inp.tagName === 'SELECT') {
+    inp.style.fontFamily = f.css || 'Arial, sans-serif';
+    inp.style.fontSize = ((f.fontsize > 0 ? f.fontsize : 11) * k).toFixed(2) + 'px';
+    inp.style.padding = '0 ' + pad + 'px';
+    return;
+  }
+  if (inp.type === 'checkbox' || inp.type === 'radio') return;
+  const groesse = feldGroesse(f, inp) * k;
+  inp.style.fontFamily = f.css;
+  inp.style.fontWeight = f.weight; inp.style.fontStyle = f.style;
+  inp.style.fontSize = groesse.toFixed(2) + 'px';
+  inp.style.textAlign = ['', 'center', 'right'][f.align] || 'left';
+  inp.style.color = f.color;
+  if (inp.tagName === 'TEXTAREA') {
+    inp.style.lineHeight = (groesse * f.pitch).toFixed(2) + 'px';   // Zeilenraster = Ascent+Descent der Schrift, wie im AP
+    inp.style.padding = pad + 'px ' + pad + 'px 0';                 // mehrzeilige Felder beginnen OBEN
+  } else {
+    inp.style.padding = '0 ' + pad + 'px';                          // <input> zentriert senkrecht von selbst (PDF-Konvention)
+    inp.style.letterSpacing = f.comb ? 'calc(' + (((f.rect[2] - f.rect[0]) - 2 * FELD_PAD) / f.maxlen * k) + 'px - 1ch)' : '';
   }
 }
 async function addWidgets(img) {
@@ -3330,31 +3444,55 @@ async function addWidgets(img) {
   if (!fields.length) return;
   const k = parseFloat(img.dataset.k);
   const wrap = img.parentElement;
+  feldFontsLaden(fields);
   for (const f of fields) {
+    if (f.type === 'Signature' || f.type === 'Button') continue;   // nicht ausfuellbar
+    const knopf = f.type === 'CheckBox' || f.type === 'RadioButton';
+    const wahl = f.type === 'ComboBox' || f.type === 'ListBox';
+    const inp = document.createElement(wahl ? 'select' : f.multiline ? 'textarea' : 'input');
     const d = document.createElement('div');
-    d.className = 'winput';
-    d._pdfRect = f.rect; d._fs = 11;
+    d.className = 'winput' + (knopf ? ' check' : '');
+    d._pdfRect = f.rect; d._f = f;
     positionRect(d, f.rect, k);
-    d.style.fontSize = Math.max(9, 11 * k / 1.1) + 'px';
-    const inp = document.createElement('input');
-    if (f.type === 'CheckBox') {
-      inp.type = 'checkbox';
-      inp.checked = ['true','1','yes','an','x'].includes((f.value||'').toLowerCase());
-      inp.addEventListener('change', () => saveWidget(f, inp.checked ? 'True' : 'False'));
+    if (knopf) {
+      inp.type = f.type === 'RadioButton' ? 'radio' : 'checkbox';
+      inp.name = 'pwfeld-' + cur.id + '-' + f.name;   // Radiogruppen: gleicher Feldname = eine Gruppe
+      inp.checked = !!f.an;
+      inp.addEventListener('change', () => saveWidget(f, inp.checked ? (f.onstate || 'True') : 'Off', inp));
+    } else if (wahl) {
+      for (const [wert, text] of (f.options || [])) {
+        const o = document.createElement('option'); o.value = wert; o.textContent = text; inp.appendChild(o);
+      }
+      inp.value = f.value || '';
+      if (f.type === 'ListBox') { inp.size = Math.max(2, (f.options || []).length); inp.multiple = !!f.multi; }
+      inp.addEventListener('change', () => saveWidget(f, inp.value, inp));
     } else {
-      inp.type = 'text'; inp.value = f.value || '';
-      inp.addEventListener('change', () => saveWidget(f, inp.value));
+      inp.type = f.password ? 'password' : 'text';
+      inp.value = f.value || '';
+      if (f.maxlen > 0) inp.maxLength = f.maxlen;
+      inp.addEventListener('change', () => saveWidget(f, inp.value, inp));
+      inp.addEventListener('input', () => { if (!(f.fontsize > 0)) feldStilAnwenden(d, kAktuell(f.page, k)); });   // "auto"-Groesse folgt dem Text
     }
-    inp.title = f.name;
+    if (f.readonly) { if (inp.tagName === 'INPUT' && !knopf) inp.readOnly = true; else inp.disabled = true; }
+    inp.title = f.label || f.name;
     d.appendChild(inp); wrap.appendChild(d);
+    feldStilAnwenden(d, k);
   }
 }
-async function saveWidget(f, value) {
+async function saveWidget(f, value, inp) {
   const fd = new FormData();
   fd.append('page', f.page); fd.append('name', f.name); fd.append('value', value);
   const r = await fetch('/api/field/' + cur.id, {method:'POST', body: fd});
-  if (r.ok) { f.value = value; setDirty(true); stat('[' + f.name + '] = ' + value, true); loadFieldSummary(); }
-  else stat(E('Fehler bei Feld ', 'Error on field ') + f.name);
+  if (r.ok) {
+    f.value = value;
+    if (f.onstate !== undefined) { fieldCache.forEach(g => { if (g.name === f.name) g.an = false; }); f.an = !!value && value !== 'Off'; }
+    setDirty(true); stat('[' + f.name + '] = ' + String(value).replace(/\r?\n/g, ' ⏎ '), true); loadFieldSummary();
+  } else {
+    if (inp) { if (f.onstate !== undefined) inp.checked = !!f.an; else inp.value = f.value || ''; }   // abgelehnt: Anzeige zurueck auf den Dateistand
+    let meldung = E('Fehler bei Feld ', 'Error on field ') + f.name;
+    try { const j = await r.json(); if (j && j.detail) meldung = j.detail; } catch (e) {}
+    stat(meldung);
+  }
 }
 
 /* ---------- Suche (schwebendes Feld, PDFgear-Art; Logik unverändert) ---------- */

@@ -2,6 +2,54 @@
 
 Alle Versionen vom ersten Prototyp bis heute. Datum: 2026-12-27.
 
+## v0.22.1 — Formularfelder so, wie das Formular sie definiert
+- **Fehlerbehobung (Nutzer-Fund: „Absender-Feld: nur eine Zeile, und die
+  auch nur mittig zentriert"):** Textfelder waren in der Arbeitsansicht
+  immer einzeilige Eingabefelder fester Schriftgröße — egal, was das
+  Formular vorgibt. Ein mehrzeilig angelegtes Feld (häufig bei Adress- und
+  Bemerkungsfeldern) nahm deshalb nur eine Zeile auf und zeigte sie
+  senkrecht mittig; die Eingabetaste machte keinen Zeilenumbruch. Jetzt
+  gilt die Definition des Feldes: **Mehrzeilige Felder sind mehrzeilige
+  Textbereiche** — sie beginnen oben, brechen an der Feldbreite um, die
+  Eingabetaste beginnt eine neue Zeile (wie in jedem anderen PDF-Programm).
+- **Schrift, Größe und Ausrichtung aus dem Formular:** Jedes Textfeld
+  erscheint in der Schrift, Größe, Farbe und Ausrichtung, die das Formular
+  ihm mitgibt (z. B. Arial 9 pt linksbündig, ein Datum zentriert) —
+  eingebettete Schriften inklusive. Bisher zeigte die Arbeitsansicht
+  pauschal eine feste Schriftgröße; der Text stand in der Ansicht größer und
+  an anderer Stelle als später in der Datei. Ansicht und gespeicherte Datei
+  stimmen jetzt überein (gleicher Zeilenabstand, gleiche Umbruchstellen).
+- **Auch in der Datei:** Beim Ausfüllen wurde die im Formular festgelegte
+  Schrift durch Helvetica ersetzt. Der Text eines ausgefüllten Feldes steht
+  jetzt in der Schrift des Formulars — in gespeicherter Datei, Ausdruck und
+  anderen Betrachtern.
+- **Weitere Feldeigenschaften:** Maximallänge (zu lange Werte werden
+  beschnitten), Kombinationsfelder (ein Zeichen je Kästchen), automatisch
+  gewählte Schriftgröße (passt sich Feldhöhe und -breite an),
+  schreibgeschützte Felder (werden abgelehnt und sind nicht editierbar),
+  Passwortfelder (verdecken die Eingabe), Auswahllisten (als Aufklappmenü),
+  Felder auf gedrehten Seiten (erscheinen an der richtigen Stelle) und
+  versteckte Felder (werden nicht mehr angeboten).
+- **Fehlerbehobung (Optionsknöpfe):** Optionsknöpfe einer Gruppe (Ja/Nein)
+  wurden wie einzelne Checkboxen behandelt und ließen sich nicht
+  zuverlässig wählen. Jeder Knopf führt jetzt seinen eigenen Zustand; die
+  Wahl eines Knopfs löst den anderen.
+- **Fehlerbehobung (Feld leeren):** Ein ausgefülltes Feld ließ sich nie
+  leeren — das Leeren wurde als fehlerhafte Anfrage abgelehnt, die
+  Oberfläche meldete nur „Fehler bei Feld". Leeren funktioniert jetzt und
+  ist rückgängig zu machen.
+- **Fehlerbehobung (Dokument-Schriften in der Formatleiste):** Die unter
+  „Aus dem Dokument" angebotenen Schriften für Freitexte luden nie — die
+  Textvorschau fiel still auf die Ersatzschrift zurück. Sie laden jetzt.
+- **Beleg:** Die Testsuite baut ein eigenes Formular mit allen Feldarten
+  (mehrzeilig, zentriert, rechtsbündig, Kombination, Maximallänge,
+  schreibgeschützt, Passwort, automatische Größe, versteckt, Checkbox,
+  Optionsgruppe, Aufklappliste, gedrehte Seite, eingebettete Schriften) und
+  prüft Beschreibung, Setzen, Ablehnungsfälle und die gespeicherte Datei bis
+  auf Pixel (Tinte oben statt mittig, Text in der Feldmitte bzw. am rechten
+  Rand, Kombinationszeichen über die Breite). Am vorherigen Stand scheitern
+  38 dieser 53 Checks, am neuen bestehen alle.
+
 ## v0.22.0 — PDF komprimieren
 - **Neues Feature (Datei verkleinern):** „Komprimieren" in der Kopfzeile
   hinter „Speichern unter" öffnet einen Dialog mit vier Stufen — *Verlustfrei

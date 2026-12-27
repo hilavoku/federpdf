@@ -35,7 +35,7 @@ os.makedirs(SIGN_DIR, exist_ok=True)
 
 app = FastAPI(title="FederPDF")
 
-APP_VERSION = "0.22.0"   # wird im Über-Dialog (Klick auf Logo/FederPDF) angezeigt
+APP_VERSION = "0.22.1"   # wird im Über-Dialog (Klick auf Logo/FederPDF) angezeigt
 
 
 @app.middleware("http")
@@ -410,24 +410,614 @@ def text(did: str, n: int):
     return {"page_w": d[n].rect.width, "page_h": d[n].rect.height, "lines": out}
 
 
-@app.get("/api/fields/{did}")
-def fields(did: str):
-    d = _doc(did)
+# ---------- Formularfelder: Feldbeschreibung + eigener Appearance-Stream (v0.22.1) ----------
+#
+# Bis v0.22.0 war jedes Textfeld in der UI ein einzeiliges <input> fester 11-px-Schrift,
+# und der Appearance-Stream (Datei, Druck, andere Viewer) kam aus PyMuPDFs
+# Widget.update(). Das ersetzt die Feldschrift durch Helvetica und schreibt /DA um
+# (gemessen: '/EF1 10 Tf' wird zu '0 0 0 rg /Helv 10 Tf'); Comb, /Q und Auto-Groesse
+# kann es sehr wohl - nur seine Masse kannte die UI nicht. Nutzer-Fund 27.12.2026
+# (DAK-Formular): Feld 'Absender' ist mehrzeilig, 138x50 pt, Arial 10 - "nur eine Zeile,
+# mittig zentriert". Seitdem ist die Felddefinition die Wahrheit (/DA, /Q, /Ff,
+# /MaxLen): der Server baut den AP mit der ECHTEN Schrift und liefert der UI dieselben
+# Masse (Rand, Zeilenraster, Ausrichtung), damit Overlay und Datei uebereinstimmen.
+
+FELD_PAD = 2.0          # Textabstand vom Feldrand in pt (PDF-Viewer-Konvention)
+FELD_AUTO_MAX = 12.0    # Schriftgroesse 0 = "auto": Obergrenze
+FELD_AUTO_MIN = 4.0
+FELD_AUS = ("", "Off", "false", "False", "0")   # Werte, die einen Check-/Radioknopf loesen
+
+# Ascent/Descent der Ersaetze, die der BROWSER fuer Base14-Schriften zeigt (Windows:
+# Arial / Times New Roman / Courier New). Der AP positioniert Zeilen ABSOLUT - das
+# Zeilenraster des Overlays muss aus denselben Werten kommen, sonst wandert im Overlay
+# Zeile 2 gegen die Datei. MuPDFs eigene Metrik (Font("helv"): 1,075/-0,299) ist eine
+# andere Welt und hier bewusst nicht im Spiel.
+_B14_METRIK = {"helv": (0.905, -0.212), "hebo": (0.905, -0.212), "heit": (0.905, -0.212), "hebi": (0.905, -0.212),
+               "tiro": (0.891, -0.216), "tibo": (0.891, -0.216), "tiit": (0.891, -0.216), "tibi": (0.891, -0.216),
+               "cour": (0.832, -0.300), "cobo": (0.832, -0.300), "coit": (0.832, -0.300), "cobi": (0.832, -0.300),
+               "symb": (0.905, -0.212), "zadb": (0.905, -0.212)}
+
+# Familienname einer PDF-Schrift -> CSS-Stack. Eingebettete Schriften setzt die UI
+# davor noch als FontFace 'pwdoc-<xref>' (/api/font/file) - der Stack ist nur der
+# Ersatz fuer Subset-Luecken und nicht eingebettete Schriften.
+_CSS_FAMILIEN = (
+    (("arial", "helvetica", "liberationsans", "albany", "arimo", "frutiger", "myriad", "univers",
+      "franklingothic", "opensans", "roboto", "lato", "notosans"), "Arial, Helvetica, sans-serif"),
+    (("times", "liberationserif", "tinos", "timroman", "nimbusroman", "garamond", "palatino",
+      "bookantiqua", "notoserif"), "'Times New Roman', Times, serif"),
+    (("courier", "liberationmono", "cousine", "nimbusmono", "consolas", "inconsolata", "mono"),
+     "'Courier New', Courier, monospace"),
+    (("segoe",), "'Segoe UI', Arial, sans-serif"),
+    (("calibri", "carlito"), "Calibri, Arial, sans-serif"),
+    (("cambria", "caladea"), "Cambria, 'Times New Roman', serif"),
+    (("verdana", "dejavusans", "bitstreamvera"), "Verdana, Arial, sans-serif"),
+    (("tahoma",), "Tahoma, Arial, sans-serif"),
+    (("georgia", "gelasio"), "Georgia, 'Times New Roman', serif"),
+    (("trebuchet",), "'Trebuchet MS', Arial, sans-serif"),
+)
+
+
+def _feld_kette(d, xref):
+    """Widget-xref und seine Parent-Kette (vererbte Feldattribute). Mergierte Felder
+    (Widget = Feld) liefern nur sich selbst."""
     out = []
-    for pno, pg in enumerate(d):
-        for w in pg.widgets():
-            out.append({
-                "page": pno,
-                "name": w.field_name,
-                "type": w.field_type_string,
-                "value": "" if w.field_value is None else str(w.field_value),
-                "rect": list(w.rect),
-            })
+    x = xref
+    for _ in range(32):
+        if not x or x in out:
+            break
+        out.append(x)
+        typ, wert = d.xref_get_key(x, "Parent")
+        x = int(wert.split()[0]) if typ == "xref" else 0
     return out
 
 
+def _feld_erbe(d, kette, schluessel):
+    """Vererbbares Feldattribut (DA, Q, Ff, MaxLen ...): Widget zuerst, dann die Parent-Kette."""
+    for x in kette:
+        try:
+            typ, wert = d.xref_get_key(x, schluessel)
+        except Exception:
+            continue
+        if typ != "null":
+            return typ, wert
+    return "null", "null"
+
+
+def _feld_ziel(d, kette):
+    """Das Feldobjekt, das /V traegt. Gibt es einen /Parent, ist es der naechste
+    Vorfahre mit /T (Radiogruppen: der gemeinsame Eltern-Knoten) - NICHT der erste
+    Knoten mit /FT: Widget-Kinder duerfen ein eigenes /FT tragen, dann wuerde /V auf
+    dem Kind landen (Suite-Fund). Ohne /Parent ist das Widget selbst das Feld."""
+    for x in kette[1:]:
+        if d.xref_get_key(x, "T")[0] != "null":
+            return x
+    return kette[-1]
+
+
+def _feld_zahl(wert, default=0.0):
+    try:
+        return float(wert)
+    except (TypeError, ValueError):
+        return default
+
+
+def _farbe_zahlen(s):
+    return [float(v) for v in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", s or "")]
+
+
+def _farbe_op(farbe, fuelly=True):
+    """(Operator, Werte) -> PDF-Farboperator ('0.5 0.5 0.5 RG', '1 0 0 rg', '0 0 0 1 k')."""
+    if not farbe or not farbe[1]:
+        return "0 g" if fuelly else "0 G"
+    werte = [max(0.0, min(1.0, v)) for v in farbe[1]]
+    if len(werte) == 1:
+        op = "g"
+    elif len(werte) == 4:
+        op = "k"
+    else:
+        op = "rg"
+    return " ".join(f"{v:.4g}" for v in werte) + " " + (op if fuelly else op.upper())
+
+
+def _farbe_hex(farbe):
+    """(Operator, Werte) -> '#rrggbb' fuer die UI (CMYK angenaehert)."""
+    if not farbe or not farbe[1]:
+        return "#000000"
+    w = [max(0.0, min(1.0, v)) for v in farbe[1]]
+    if len(w) == 1:
+        r = g = b = w[0]
+    elif len(w) == 4:
+        c, m, y, k = w
+        r, g, b = (1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)
+    else:
+        r, g, b = (w + [0, 0, 0])[:3]
+    return "#%02x%02x%02x" % (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
+
+
+def _feld_da(d, kette):
+    """Default-Appearance des Felds (Widget, Parent-Kette, AcroForm) ->
+    (Schriftname, Groesse, Farbe). Farbe = (Operator, Werte 0..1) der LETZTEN
+    Fuellfarbe; die Reihenfolge der Operatoren ist frei (Acrobat schreibt
+    '0 0 0 rg /Helv 10 Tf'). Ohne DA: Helvetica auto (Viewer-Standard)."""
+    typ, da = _feld_erbe(d, kette, "DA")
+    if typ == "null":
+        typ, da = d.xref_get_key(d.pdf_catalog(), "AcroForm/DA")
+    toks = (da if typ != "null" else "").split()
+    schrift, groesse, farbe = None, None, None
+    for i, t in enumerate(toks):
+        if t == "Tf" and i >= 2:
+            schrift = toks[i - 2].lstrip("/")
+            groesse = _feld_zahl(toks[i - 1], None)
+        elif t in ("rg", "g", "k") and i >= 1:
+            n = {"rg": 3, "g": 1, "k": 4}[t]
+            try:
+                farbe = (t, tuple(float(v) for v in toks[i - n:i]))
+            except ValueError:
+                pass
+    return schrift, groesse, farbe
+
+
+def _b14_alias(name):
+    """Base14-Alias (helv/hebo/.../cour) zu einem Schrift-Ressourcennamen oder BaseFont -
+    auch die metrikverwandten Systemschriften (Arial <-> Helvetica, Times New Roman,
+    Courier New) werden darauf gemappt: gleiche Zeichenbreiten, gleiches Zeilenraster."""
+    n = re.sub(r"^[A-Z]{6}\+", "", name or "").lower().replace(",", "")
+    if n == "symbol" or n.startswith("symbol"):
+        return "symb"
+    if "zapfdingbats" in n:
+        return "zadb"
+    if n.startswith(("arial", "helv")) or "liberationsans" in n:
+        fam = "he"
+    elif n.startswith(("times", "tiro", "nimbusroman", "liberationserif")):
+        fam = "ti"
+    elif n.startswith(("courier", "cour", "nimbusmono", "liberationmono")):
+        fam = "co"
+    else:
+        return None
+    fett = "bold" in n or "-bd" in n or n.endswith("bd") or "black" in n or "semibold" in n
+    kursiv = "italic" in n or "oblique" in n or "-it" in n or n.endswith("it")
+    return fam + ("bi" if fett and kursiv else "bo" if fett else "it" if kursiv else "")
+
+
+def _feld_cache(d, did):
+    """Schrift-Cache eines Dokuments. Gebunden an die IDENTITAET des Document-Objekts:
+    nach jedem Speichern oeffnet der Server das Dokument neu, und Einbrennen/Komprimieren
+    nummerieren die Xrefs um - ein Cache, der an der did haengt, wuerde danach auf
+    verschobene Font-Objekte zeigen."""
+    cache = docs[did].get("feldfonts")
+    if not cache or cache.get("_doc") is not d:
+        cache = docs[did]["feldfonts"] = {"_doc": d}
+    return cache
+
+
+def _feld_font_objekt(d, did, basefont):
+    """Base14-Font-Objekt fuer AP-Ressourcen (je Dokument+Name eines, WinAnsi) - erst beim
+    AP-Bau anlegen: ein GET /api/fields soll nichts im Dokument erzeugen."""
+    cache = _feld_cache(d, did)
+    key = ("b14", basefont)
+    if key not in cache:
+        cache[key] = _font_xref(d, basefont)
+    return cache[key]
+
+
+def _feld_schrift(d, did, pg, kette, schriftname):
+    """Loest den DA-Schriftnamen eines Textfelds auf -> dict mit Metrik-Objekt
+    (pymupdf.Font: Zeichenbreiten, Glyphen), Ascent/Descent (Zeilenraster), AP-Schrift-
+    Xref, BaseFont und CSS-Stack. Ressourcen-Suche wie im PDF-Standard: Widget-/DR,
+    Parent-/DR, AcroForm-/DR, Seiten-Ressourcen. Je Dokument+Seite+Name gecacht."""
+    cache = _feld_cache(d, did)
+    key = (pg.number, schriftname)
+    if key in cache:
+        return cache[key]
+    fx = 0
+    for x in kette:   # Widget-/DR, dann die Parent-Kette
+        try:
+            typ, wert = d.xref_get_key(x, f"DR/Font/{schriftname}")
+        except Exception:
+            continue
+        if typ == "xref":
+            fx = int(wert.split()[0])
+            break
+    if not fx:   # AcroForm-/DR - als Pfad vom Katalog gelesen: das Dictionary darf inline ODER indirekt sein
+        try:
+            typ, wert = d.xref_get_key(d.pdf_catalog(), f"AcroForm/DR/Font/{schriftname}")
+        except Exception:
+            typ, wert = "null", "null"
+        if typ == "xref":
+            fx = int(wert.split()[0])
+    if not fx:   # Seiten-Ressourcen
+        typ, wert = d.xref_get_key(pg.xref, f"Resources/Font/{schriftname}")
+        if typ == "xref":
+            fx = int(wert.split()[0])
+    basefont, subtyp, buf, ext = "", "", None, ""
+    descriptor_flags = 0
+    if fx:
+        t_name, w_name = d.xref_get_key(fx, "BaseFont")
+        basefont = w_name.lstrip("/") if t_name == "name" else ""
+        subtyp = d.xref_get_key(fx, "Subtype")[1].lstrip("/")
+        try:
+            _n, ext, _t, buf = d.extract_font(fx)
+        except Exception:
+            buf = None
+        dx = d.xref_get_key(fx, "FontDescriptor")
+        if dx[0] == "xref":
+            descriptor_flags = int(_feld_zahl(d.xref_get_key(int(dx[1].split()[0]), "Flags")[1], 0))
+    info = {"xref": fx, "basefont": basefont, "modus": "base14", "ap_xref": 0, "identity": False,
+            "ladbar": False, "winansi": True, "metrik": None, "css": "", "fett": False, "kursiv": False}
+    metrik = None
+    if buf:
+        try:
+            metrik = pymupdf.Font(fontbuffer=buf)
+        except Exception:
+            metrik, buf = None, None
+    if metrik is not None and not any(metrik.has_glyph(ord(c)) for c in "Aa0 "):
+        # Kein einziges Grundzeichen ansprechbar (MuPDF-Teilmengen behalten keine cmap):
+        # fuer AP und Overlay gleichermaessen unbrauchbar -> wie nicht eingebettet behandeln,
+        # damit beide denselben Familien-Ersatz zeigen (sonst Tofu im Overlay gegen Helvetica in der Datei).
+        metrik, buf = None, None
+    if metrik is not None:
+        # eingebettet: die Feldschrift selbst - Type0 = Glyph-IDs, sonst WinAnsi-Bytes
+        info["modus"], info["ap_xref"] = "eingebettet", fx
+        info["identity"] = subtyp == "Type0"
+        t_enc, w_enc = d.xref_get_key(fx, "Encoding")
+        if t_enc == "name":
+            info["winansi"] = w_enc in ("/WinAnsiEncoding",)
+        elif t_enc == "dict":
+            info["winansi"] = d.xref_get_key(fx, "Encoding/BaseEncoding")[1] in ("/WinAnsiEncoding", "null")
+        info["ladbar"] = ext in ("ttf", "otf")
+        asc, desc = metrik.ascender, metrik.descender
+        if not (0.3 < asc < 2 and -1.5 < desc < 0):
+            asc, desc = 0.905, -0.212
+    else:
+        # nicht eingebettet: Base14 (ggf. ueber den BaseFont-Namen gemappt)
+        alias = _b14_alias(schriftname) or _b14_alias(basefont) or "helv"
+        try:
+            metrik = pymupdf.Font(alias)
+        except Exception:
+            metrik, alias = pymupdf.Font("helv"), "helv"
+        asc, desc = _B14_METRIK[alias]
+        info["ap_xref"], info["b14"] = 0, FONTS_AP[alias]   # Font-Objekt erst beim AP-Bau (_feld_font_objekt)
+    info["metrik"], info["asc"], info["desc"] = metrik, asc, desc
+    low = re.sub(r"^[A-Z]{6}\+", "", (basefont or schriftname)).lower().replace(",", "")
+    fett = bool(descriptor_flags & (1 << 18)) or "bold" in low or "-bd" in low or low.endswith("bd")
+    kursiv = bool(descriptor_flags & (1 << 19)) or "italic" in low or "oblique" in low or "-it" in low
+    familie = ""
+    for stichworte, css in _CSS_FAMILIEN:
+        if any(s in low for s in stichworte):
+            familie = css
+            break
+    if not familie:
+        familie = "'Times New Roman', serif" if descriptor_flags & 2 else "'Courier New', monospace" if descriptor_flags & 1 else "Arial, sans-serif"
+    # eingebettete Schriften tragen Fett/Kursiv in den Umrissen - nicht nochmals synthetisieren
+    info["fett"] = False if info["ladbar"] else fett
+    info["kursiv"] = False if info["ladbar"] else kursiv
+    info["css"] = (f"'pwdoc-{fx}', " if info["ladbar"] else "") + familie
+    cache[key] = info
+    return info
+
+
+def _feld_beschreibung(d, did, pg, w):
+    """Alles, was UI und AP ueber ein Feld wissen muessen (JSON fuer /api/fields)."""
+    typ = w.field_type_string
+    kette = _feld_kette(d, w.xref)
+    ff = int(_feld_zahl(_feld_erbe(d, kette, "Ff")[1], 0))
+    rect = list(w.rect)
+    if pg.rotation:
+        rect = list(w.rect * pg.rotation_matrix)   # gedrehte Seiten: Lage im gedrehten Seitenbild
+    wert = "" if w.field_value is None else str(w.field_value)
+    f = {"page": pg.number, "name": w.field_name, "type": typ, "value": wert, "rect": rect,
+         "xref": w.xref, "readonly": bool(ff & 1), "label": w.field_label or ""}
+    if typ == "Text":
+        schriftname, groesse, farbe = _feld_da(d, kette)
+        schrift = _feld_schrift(d, did, pg, kette, schriftname or "Helv")
+        maxlen = int(_feld_zahl(_feld_erbe(d, kette, "MaxLen")[1], 0))
+        alias = _b14_alias(schriftname) or _b14_alias(schrift["basefont"])
+        f.update({
+            "multiline": bool(ff & 4096), "password": bool(ff & 8192),
+            "comb": bool(ff & (1 << 24)) and maxlen > 0,
+            "align": int(_feld_zahl(_feld_erbe(d, kette, "Q")[1], 0)),
+            "fontsize": groesse or 0.0, "color": _farbe_hex(farbe), "maxlen": maxlen,
+            "fontname": schriftname or "",
+            "basefont": schrift["basefont"] or (FONTS_AP.get(alias) if alias else schriftname) or "",
+            "fontxref": schrift["xref"] if schrift["ladbar"] else 0,
+            "css": schrift["css"], "weight": "bold" if schrift["fett"] else "normal",
+            "style": "italic" if schrift["kursiv"] else "normal",
+            "pitch": schrift["asc"] - schrift["desc"],
+        })
+    elif typ in ("CheckBox", "RadioButton"):
+        on = w.on_state()
+        t_as, w_as = d.xref_get_key(w.xref, "AS")
+        f["onstate"] = on or ""
+        f["an"] = bool(on) and (w_as.lstrip("/") == on if t_as == "name" else wert.lower() in ("true", "1", "yes", "an", "x"))
+    elif typ in ("ComboBox", "ListBox"):
+        f["options"] = [[str(o[0]), str(o[1])] if isinstance(o, (list, tuple)) else [str(o), str(o)]
+                        for o in (w.choice_values or [])]
+        f["editable"] = bool(ff & (1 << 18))
+        f["multi"] = bool(ff & (1 << 20))
+    return f
+
+
+def _feld_wert(d, w):
+    """Feldwert (der ganzen Gruppe!) wie er zurueckgespielt werden muss: /V des
+    Feldobjekts - bei Radiogruppen der gewaehlte Zustandsname, nicht der per-Widget-
+    Zustand, den w.field_value liefert."""
+    typ, wert = d.xref_get_key(_feld_ziel(d, _feld_kette(d, w.xref)), "V")
+    if typ == "null":
+        return ""
+    return wert.lstrip("/") if typ == "name" else wert
+
+
+def _feld_doc_glyph(schrift, ch):
+    """Hat die Dokumentschrift dieses Zeichen (und laesst es sich im AP ansprechen)?"""
+    if not schrift["metrik"].has_glyph(ord(ch)):
+        return False
+    if schrift["identity"]:
+        return True
+    try:
+        ch.encode("cp1252")
+    except UnicodeEncodeError:
+        return False
+    return schrift["winansi"]
+
+
+_helv_metrik = None
+
+
+def _feld_breite(schrift, text, groesse):
+    """Breite eines Texts in der Feldschrift; Luecken (Subset ohne Zeichen) zaehlen mit
+    der Helvetica-Breite, mit der sie der AP auch zeichnet."""
+    if schrift["modus"] != "eingebettet":
+        return schrift["metrik"].text_length(text, fontsize=groesse)
+    global _helv_metrik
+    if _helv_metrik is None:
+        _helv_metrik = pymupdf.Font("helv")
+    breite = 0.0
+    for ch in text:
+        m = schrift["metrik"] if _feld_doc_glyph(schrift, ch) else _helv_metrik
+        breite += m.text_length(ch, fontsize=groesse)
+    return breite
+
+
+def _feld_layout(schrift, groesse, multiline, comb, maxlen, breite, text):
+    """Visuelle Zeilen eines Textfelds: [(teile, breite)] mit teile = [(text, x)] (x vom
+    linken Feldrand). Mehrzeilig wird an Leerzeichen umgebrochen wie eine CSS-Textarea
+    bzw. ein PDF-Viewer (ueberlange Woerter zeichenweise), Comb setzt ein Zeichen je
+    Zelle, einzeilig wird nie umgebrochen."""
+    pad = FELD_PAD
+    innen = max(1.0, breite - 2 * pad)
+    if comb and maxlen > 0:
+        zelle = innen / maxlen
+        rest = text.replace("\n", "")
+        teile = [(ch, pad + i * zelle + max(0.0, (zelle - _feld_breite(schrift, ch, groesse)) / 2))
+                 for i, ch in enumerate(rest[:maxlen])]
+        return [(teile, innen)]
+    out = []
+    for logisch in text.split("\n"):
+        if not multiline:
+            out.append(([(logisch, pad)], _feld_breite(schrift, logisch, groesse)))
+            continue
+        rest = logisch
+        while True:
+            passt_ganz = _feld_breite(schrift, rest, groesse) <= innen + 0.01 or len(rest) <= 1
+            if passt_ganz:
+                out.append(([(rest, pad)], _feld_breite(schrift, rest, groesse)))
+                break
+            # laengstes Praefix, das noch passt (die Breite steigt monoton mit der Laenge)
+            lo, hi = 1, len(rest) - 1
+            while lo < hi:
+                mitte = (lo + hi + 1) // 2
+                if _feld_breite(schrift, rest[:mitte], groesse) <= innen + 0.01:
+                    lo = mitte
+                else:
+                    hi = mitte - 1
+            n = lo
+            if rest[n] != " ":
+                sp = rest.rfind(" ", 0, n)
+                if sp > 0:   # mitten im Wort: zurueck zum letzten Leerzeichen
+                    zeile = rest[:sp].rstrip()
+                    out.append(([(zeile, pad)], _feld_breite(schrift, zeile, groesse)))
+                    rest = rest[sp + 1:]
+                    continue
+                out.append(([(rest[:n], pad)], _feld_breite(schrift, rest[:n], groesse)))   # Wort laenger als die Zeile: zeichenweise
+                rest = rest[n:]
+            else:
+                out.append(([(rest[:n], pad)], _feld_breite(schrift, rest[:n], groesse)))
+                rest = rest[n + 1:]
+    return out
+
+
+def _feld_groesse(schrift, f, breite, hoehe, text):
+    """Schriftgroesse eines Textfelds. Fest (DA), sonst 'auto' (0): einzeilig Pasform
+    in Hoehe UND Breite, mehrzeilig so gross, dass der umbrochene Text in die Hoehe
+    passt (Obergrenze FELD_AUTO_MAX) - PyMuPDF nahm stur 12."""
+    if f["fontsize"] and f["fontsize"] > 0:
+        return f["fontsize"]
+    zeilen_h = max(1.0, hoehe - 2 * FELD_PAD)
+    innen = max(1.0, breite - 2 * FELD_PAD)
+    raster = schrift["asc"] - schrift["desc"]
+    nach_hoehe = zeilen_h / raster
+    if f["comb"]:
+        return min(FELD_AUTO_MAX, nach_hoehe)
+    if not f["multiline"]:
+        b = _feld_breite(schrift, text, 1.0)
+        return max(1.0, min(nach_hoehe, innen / b if b > 0 else nach_hoehe))
+    s = min(FELD_AUTO_MAX, nach_hoehe)
+    while s > FELD_AUTO_MIN:
+        if len(_feld_layout(schrift, s, True, False, 0, breite, text)) * s * raster <= zeilen_h:
+            break
+        s -= 0.5
+    return max(FELD_AUTO_MIN, s)
+
+
+def _feld_runs(schrift, text):
+    """Text als Ausgabe-Segmente [(ziel, inhalt)]: ziel 'doc' = Dokumentschrift (Type0:
+    Glyph-ID-Hexstring, sonst WinAnsi-Literal), 'helv' = Zeichen ohne Glyph in der
+    (Subset-)Schrift oder nicht cp1252-faehig -> Helvetica-Segment."""
+    segmente = []
+    def push(ziel, inhalt):
+        if not inhalt:
+            return
+        if segmente and segmente[-1][0] == ziel:
+            segmente[-1] = (ziel, segmente[-1][1] + inhalt)
+        else:
+            segmente.append((ziel, inhalt))
+    for ch in text:
+        if schrift["modus"] != "eingebettet":
+            push("doc", _pdf_string(ch)[1:-1].decode("latin-1"))
+        elif _feld_doc_glyph(schrift, ch):
+            push("doc", f"{schrift['metrik'].has_glyph(ord(ch)):04X}" if schrift["identity"]
+                 else _pdf_string(ch)[1:-1].decode("latin-1"))
+        else:
+            push("helv", _pdf_string(ch)[1:-1].decode("latin-1"))
+    return segmente
+
+
+def _feld_rhmen(d, kette):
+    """Rahmen eines Felds aus /MK und /BS (oder aelter: /Border): (Fuellfarbe, Randfarbe,
+    Breite, Stil, Strichliste). Farben als (Operator, Werte) oder None. Ein Rand wird nur
+    gezeichnet, wenn es eine Randfarbe gibt (Acrobat-Konvention: fehlendes /BC = randlos),
+    Breite 0 = randlos - dasselbe Bild, das schon PyMuPDFs update() zeichnete."""
+    def mk(schluessel):
+        for x in kette:
+            typ, wert = d.xref_get_key(x, "MK/" + schluessel)
+            if typ != "null":
+                z = _farbe_zahlen(wert)
+                if z:
+                    return ("g" if len(z) == 1 else "k" if len(z) == 4 else "rg", tuple(z))
+        return None
+    fuellung = mk("BG")
+    rand = mk("BC")
+    if rand is None:
+        typ, wert = d.xref_get_key(kette[0], "C")
+        z = _farbe_zahlen(wert) if typ == "array" else []
+        if z:
+            rand = ("g" if len(z) == 1 else "k" if len(z) == 4 else "rg", tuple(z))
+    if _feld_erbe(d, kette, "BS")[0] != "null":
+        bw = _feld_zahl(_feld_erbe(d, kette, "BS/W")[1], 1.0)
+        stil = _feld_erbe(d, kette, "BS/S")[1].lstrip("/") or "S"
+        striche = _farbe_zahlen(_feld_erbe(d, kette, "BS/D")[1])
+    else:
+        b = _farbe_zahlen(_feld_erbe(d, kette, "Border")[1])
+        bw = b[2] if len(b) >= 3 else 1.0   # kein /Border: Standard [0 0 1]
+        stil, striche = "S", []
+    return fuellung, rand, max(0.0, bw), stil, striche
+
+
+def _feld_rand_ops(breite, hoehe, rand, bw, stil, striche):
+    """Rand-Zeichen eines Feld-AP (Acrobat-Konvention: innerhalb der BBox gezeichnet)."""
+    if not rand or bw <= 0:
+        return []
+    farbe = _farbe_op(rand, fuelly=False)
+    rahmen = (f"{bw / 2:.3f} {bw / 2:.3f} m {breite - bw / 2:.3f} {bw / 2:.3f} l "
+              f"{breite - bw / 2:.3f} {hoehe - bw / 2:.3f} l {bw / 2:.3f} {hoehe - bw / 2:.3f} l h")
+    if stil in ("I", "B"):
+        # Inset/Beveled: helle und dunkle Kante (erhaben/vertieft), dazu der farbige Rahmen
+        d = max(1.0, bw)
+        unten_rechts = (f"{d / 2:.3f} {d / 2:.3f} m {breite - d / 2:.3f} {d / 2:.3f} l "
+                        f"{breite - d / 2:.3f} {hoehe - d / 2:.3f} l S")
+        oben_links = (f"{breite - d / 2:.3f} {hoehe - d / 2:.3f} m {d / 2:.3f} {hoehe - d / 2:.3f} l "
+                      f"{d / 2:.3f} {d / 2:.3f} l S")
+        dunkel, hell = "0 0 0 RG", "1 1 1 RG"
+        return ["q", f"{d} w", dunkel if stil == "B" else hell, unten_rechts,
+                hell if stil == "B" else dunkel, oben_links, "Q",
+                "q", farbe, f"{bw} w", rahmen, "S", "Q"]
+    if stil == "U":
+        return ["q", farbe, f"{bw} w", f"0 {bw / 2:.3f} m {breite:.3f} {bw / 2:.3f} l S", "Q"]
+    out = ["q"]
+    if stil == "D":
+        striche = striche or [3, 3]
+        out.append("[" + " ".join(f"{s:g}" for s in striche) + "] 0 d")
+    return out + [farbe, f"{bw} w", rahmen, "S", "Q"]
+
+
+def _feld_ap_stream(d, did, w, schrift, f, text):
+    """Appearance-Stream eines Textfelds: Kasten (Hintergrund/Rand aus /MK und /BS) und
+    der Text in der ECHTEN Feldschrift - mehrzeilig oben beginnend mit Wortumbruch,
+    einzeilig senkrecht zentriert, ausgerichtet nach /Q, Comb mit einem Zeichen je
+    Zelle. Liefert (Stream, Font-Ressourcen, BBox)."""
+    r = pymupdf.Rect(w.rect)
+    breite, hoehe = r.width, r.height
+    fuellung, rand, bw, stil, striche = _feld_rhmen(d, _feld_kette(d, w.xref))
+    groesse = _feld_groesse(schrift, f, breite, hoehe, text)
+    zeilen = _feld_layout(schrift, groesse, f["multiline"], f["comb"], f["maxlen"], breite, text)
+    raster = schrift["asc"] - schrift["desc"]
+    pitch = groesse * raster
+    pad = FELD_PAD
+    innen = max(1.0, breite - 2 * pad)
+    t = ["/Tx BMC", "q", f"0 0 {breite:.3f} {hoehe:.3f} re W n"]
+    if fuellung:
+        t.append(f"{_farbe_op(fuellung)} 0 0 {breite:.3f} {hoehe:.3f} re f")
+    t += _feld_rand_ops(breite, hoehe, rand, bw, stil, striche)
+    if rand and bw > 0:   # Text nicht ueber den Rand malen (randlose Felder sind schon auf die BBox begrenzt)
+        t.append(f"{bw:.3f} {bw:.3f} {max(0.0, breite - 2 * bw):.3f} {max(0.0, hoehe - 2 * bw):.3f} re W n")
+    t += ["BT", _farbe_op(f["_farbe"])]
+    braucht_helv = False
+    for n, (teile, zbreite) in enumerate(zeilen):
+        oben = pad + n * pitch if f["multiline"] else pad + max(0.0, (hoehe - 2 * pad - pitch) / 2)
+        y = hoehe - oben - schrift["asc"] * groesse
+        # /Q: 0 links, 1 zentriert, 2 rechts. Ueberlaenger zeigen wie im Viewer den
+        # Anfang (links), die Mitte (zentriert) bzw. das Ende (rechts) - der Versatz
+        # darf deshalb NIE geklemmt werden (erster Versuch klemmte auf "Ende sichtbar"
+        # und stellte jeden Linksbuendigen rechtsbuedig hin).
+        versatz = 0.0
+        if not f["comb"]:
+            versatz = (innen - zbreite) / 2 if f["align"] == 1 else innen - zbreite if f["align"] == 2 else 0.0
+        for txt, x in teile:
+            for ziel, inhalt in _feld_runs(schrift, txt):
+                braucht_helv |= ziel == "helv"
+                arg = f"<{inhalt}>" if ziel == "doc" and schrift["identity"] else f"({inhalt})"
+                t.append(f"1 0 0 1 {x + versatz:.3f} {y:.3f} Tm /{'F' if ziel == 'doc' else 'Fh'} {groesse:.3f} Tf {arg} Tj")
+    t += ["ET", "Q", "EMC"]
+    res = f"/F {schrift['ap_xref'] or _feld_font_objekt(d, did, schrift['b14'])} 0 R"
+    if braucht_helv:
+        res += f" /Fh {_feld_font_objekt(d, did, 'Helvetica')} 0 R"
+    return " ".join(t).encode("latin-1", "replace"), res, f"[0 0 {breite:.3f} {hoehe:.3f}]"
+
+
+def _feld_ap_setzen(d, w, stream, resources, bbox):
+    """AP als NEUES Form-XObject hinzufen (nie ein bestehendes ueberschreiben: Designer-
+    APs koennen von mehreren Widgets geteilt sein) und beim Widget einhaengen."""
+    ax = d.get_new_xref()
+    d.update_object(ax, "<< >>")
+    for k, v in (("Type", "/XObject"), ("Subtype", "/Form"), ("BBox", bbox),
+                 ("Matrix", "[1 0 0 1 0 0]"), ("Resources", f"<< /Font << {resources} >> >>")):
+        d.xref_set_key(ax, k, v)
+    d.update_stream(ax, stream, compress=True)
+    d.xref_set_key(w.xref, "AP/N", f"{ax} 0 R")
+
+
+def _pdf_wert_string(text):
+    """Wert als PDF-String: WinAnsi-Literal wie bisher, bei Zeichen ausserhalb von
+    cp1252 als UTF-16BE mit BOM (Acrobat-Konvention) - sonst ginge der Text in /V verloren."""
+    try:
+        text.encode("cp1252")
+    except UnicodeEncodeError:
+        return "<FEFF" + text.encode("utf-16-be").hex().upper() + ">"
+    return _pdf_string(text).decode("latin-1")
+
+
+def _feld_text_setzen(d, did, pg, w, wert):
+    """Wert eines Textfelds: /V direkt schreiben (PyMuPDFs field_value-Setter merkt ihn
+    sich nur - geschrieben wird er erst mit update(), und das ersetzt uns den AP) und
+    den Appearance-Stream selbst bauen."""
+    text = (wert or "").replace("\r\n", "\n").replace("\r", "\n")
+    kette = _feld_kette(d, w.xref)
+    maxlen = int(_feld_zahl(_feld_erbe(d, kette, "MaxLen")[1], 0))
+    if maxlen > 0:
+        text = text[:maxlen]   # MaxLen gilt auch serverseitig - Viewer zeigen ohnehin nur die ersten MaxLen Zeichen
+    d.xref_set_key(_feld_ziel(d, kette), "V", _pdf_wert_string(text))
+    r = pymupdf.Rect(w.rect)
+    if r.width < 1 or r.height < 1:
+        return   # entartetes Feld ohne Flaeche: nur /V
+    f = _feld_beschreibung(d, did, pg, w)
+    f["_farbe"] = _feld_da(d, kette)[2]
+    schrift = _feld_schrift(d, did, pg, kette, f["fontname"] or "Helv")
+    stream, res, bbox = _feld_ap_stream(d, did, w, schrift, f, text)
+    _feld_ap_setzen(d, w, stream, res, bbox)
+
+
 def _feld_wert_setzen(doc, w, value):
-    """Setzt Widget-Wert; Leerstring braucht /V-Diretcing (PyMuPDF ignoriert '')."""
+    """Setzt Widget-Wert ueber PyMuPDF (Auswahlfelder); Leerstring braucht /V-Diretcing (PyMuPDF ignoriert '')."""
     if value == "":
         w.field_value = " "
         w.update()
@@ -437,24 +1027,94 @@ def _feld_wert_setzen(doc, w, value):
         w.update()
 
 
-@app.post("/api/field/{did}")
-async def set_field(did: str, page: int = Form(...), name: str = Form(...), value: str = Form(...)):
-    d = _doc(did)
-    found = False
-    for w in d[page].widgets():
-        if w.field_name == name:
-            old = "" if w.field_value is None else str(w.field_value)
-            if w.field_type_string in ("CheckBox", "RadioButton"):
-                w.field_value = value.lower() in ("1", "true", "yes", "an", "x")
-                w.update()
-            else:
-                _feld_wert_setzen(d, w, value)
-            found = True
-            push_undo(did, {"op": "field", "page": page, "name": name, "value": old})
-    if not found:
-        raise HTTPException(404, "Feld nicht gefunden: " + name)
-    return {"ok": True}
+def _feld_setzen(d, did, pg, w, wert):
+    """Wert EINES Widgets setzen. Textfelder: /V direkt + eigener AP. Check/Radio:
+    der Zustandsname (on_state) waehlt, 'Off' loest nur den gerade gewaehlten Knopf -
+    nie den ganzen Feldnamen umpolen (Radiogruppen: jedes Widget hat einen eigenen
+    On-Zustand). Auswahl-Felder laufen weiter ueber PyMuPDF."""
+    typ = w.field_type_string
+    if typ == "Text":
+        _feld_text_setzen(d, did, pg, w, wert)
+        return
+    if typ in ("CheckBox", "RadioButton"):
+        on = w.on_state()
+        waehlen = bool(on) and wert not in FELD_AUS and (
+            wert == on or (typ == "CheckBox" and wert.lower() in ("true", "1", "yes", "an", "x")))
+        ist_an = bool(on) and d.xref_get_key(w.xref, "AS")[1].lstrip("/") == on
+        if waehlen:
+            w.field_value = on
+        elif ist_an and wert in FELD_AUS:
+            w.field_value = False   # nur wenn DIESER Knopf gerade an ist
+        else:
+            return   # unveraendert - ein anderer Knopf der Gruppe ist gemeint
+        w.update()
+        return
+    if typ in ("ComboBox", "ListBox"):
+        exporte = {str(o[0]) if isinstance(o, (list, tuple)) else str(o) for o in (w.choice_values or [])}
+        if not (w.field_flags & (1 << 18)) and exporte and wert not in exporte:
+            raise HTTPException(400, "Wert steht nicht in der Auswahlliste: " + wert)
+        _feld_wert_setzen(d, w, wert)
+        return
+    raise HTTPException(400, "Dieses Feld kann nicht ausgefüllt werden: " + (w.field_name or ""))
 
+
+@app.get("/api/fields/{did}")
+def fields(did: str):
+    """Alle sichtbaren Formularfelder mit voller Beschreibung (siehe _feld_beschreibung).
+    Versteckte Felder (/F Hidden oder NoView) bleiben weg - die zeigt kein Viewer an.
+    Ein kaputtes Feld wirft nie die ganze Liste: es erscheint mit den Grunddaten."""
+    d = _doc(did)
+    out = []
+    for pg in d:
+        try:
+            widgets = list(pg.widgets() or [])
+        except Exception:
+            continue
+        for w in widgets:
+            try:
+                flags = int(_feld_zahl(d.xref_get_key(w.xref, "F")[1], 4))
+            except Exception:
+                flags = 4
+            if flags & 34:
+                continue
+            try:
+                out.append(_feld_beschreibung(d, did, pg, w))
+            except Exception:
+                out.append({"page": pg.number, "name": w.field_name, "type": w.field_type_string,
+                            "value": "" if w.field_value is None else str(w.field_value), "rect": list(w.rect)})
+    return out
+
+
+@app.post("/api/field/{did}")
+async def set_field(did: str, page: int = Form(...), name: str = Form(...), value: str = Form("")):
+    """Wert eines Formularfelds setzen (Undo-faehig). Check/Radio erwarten den
+    Zustandsnamen (on_state) bzw. 'Off', Auswahl-Felder einen Wert aus der Optionsliste,
+    wenn das Feld nicht frei editierbar ist. Schreibgeschuetzte Felder (Ff-Bit 1)
+    verweigern wir wie jeder Viewer.
+    value mit Default "": FastAPI wertet einen LEEREN String bei Form(...) als fehlend
+    (422) - bis v0.22.1 liess sich dadurch kein Feld leeren (Suite-Fund)."""
+    d = _doc(did)
+    if page < 0 or page >= d.page_count:
+        raise HTTPException(404, "Seite existiert nicht")
+    pg = d[page]
+    gefunden = False
+    alt = ""
+    letztes = None
+    for w in pg.widgets():
+        if w.field_name != name:
+            continue
+        if not gefunden:
+            alt = _feld_wert(d, w)
+            if _feld_beschreibung(d, did, pg, w)["readonly"]:
+                raise HTTPException(403, "Feld ist schreibgeschützt: " + name)
+        gefunden = True
+        _feld_setzen(d, did, pg, w, value)
+        letztes = w
+    if not gefunden:
+        raise HTTPException(404, "Feld nicht gefunden: " + name)
+    if _feld_wert(d, letztes) != alt:   # ein No-op (z. B. Zustandsname eines anderen Radioknopfs) bekommt keinen Undo-Schritt
+        push_undo(did, {"op": "field", "page": page, "name": name, "value": alt})
+    return {"ok": True}
 
 @app.get("/api/hasannots/{did}")
 def hasannots(did: str):
@@ -2854,11 +3514,10 @@ def undo(did: str):
     elif op == "field":
         for w in pg.widgets():
             if w.field_name == e["name"]:
-                if w.field_type_string in ("CheckBox", "RadioButton"):
-                    w.field_value = e["value"].lower() in ("1", "true", "yes", "an", "x")
-                    w.update()
-                else:
-                    _feld_wert_setzen(d, w, e["value"])
+                try:
+                    _feld_setzen(d, did, pg, w, e["value"])   # gleicher Weg wie das Setzen (eigener AP, Zustandsnamen)
+                except HTTPException:
+                    pass   # Undo darf nie an einem Feld scheitern
     elif op == "rotate":
         pg.set_rotation((pg.rotation + e["delta"]) % 360)
     elif op == "shape-recreate":
